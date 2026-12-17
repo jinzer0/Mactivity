@@ -1,0 +1,104 @@
+name: Prepare Sparkle appcast
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Tag of the draft release (for example, v0.1.0)
+        required: true
+        type: string
+      zip_sha256:
+        description: SHA-256 of the locally notarized and stapled ZIP
+        required: true
+        type: string
+
+permissions:
+  # Draft releases are visible only to clients with push access.
+  contents: write
+
+concurrency:
+  group: prepare-sparkle-appcast
+  cancel-in-progress: false
+
+jobs:
+  appcast:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Check out the trusted workflow branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the notarized ZIP from the draft
+        id: archive
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ZIP_SHA256: ${{ inputs.zip_sha256 }}
+        with:
+          script: |
+            const fs = require('node:fs/promises');
+            const path = require('node:path');
+            const { RELEASE_TAG: tag, ZIP_SHA256: hash } = process.env;
+            if (!/^v\d+\.\d+\.\d+$/.test(tag) || tag !== tag.trim() || !/^[a-f0-9]{64}$/i.test(hash) || hash.length !== 64) {
+              core.setFailed('Expected a vX.Y.Z tag and a 64-character ZIP SHA-256.');
+              return;
+            }
+            const releases = await github.paginate(github.rest.repos.listReleases, context.repo);
+            if (releases.some(release => !release.draft)) {
+              core.setFailed('This workflow is only for the first release; preserve the existing appcast for subsequent releases.');
+              return;
+            }
+            const release = releases.find(release => release.draft && !release.prerelease && release.tag_name === tag);
+            const name = `Mactivity-${tag.slice(1)}-macOS-arm64.zip`;
+            const asset = release?.assets.find(asset => asset.name === name && asset.state === 'uploaded');
+            if (!asset) {
+              core.setFailed(`Draft ${tag} must contain ${name}.`);
+              return;
+            }
+            if (asset.size > 100 * 1024 * 1024) {
+              core.setFailed('Release ZIP exceeds the 100 MiB limit.');
+              return;
+            }
+            const response = await github.rest.repos.getReleaseAsset({
+              ...context.repo,
+              asset_id: asset.id,
+              headers: { accept: 'application/octet-stream' },
+            });
+            const directory = await fs.mkdtemp(path.join(process.env.RUNNER_TEMP, 'mactivity-appcast-'));
+            const archive = path.join(directory, name);
+            await fs.writeFile(archive, Buffer.from(response.data), { flag: 'wx' });
+            core.setOutput('archive', archive);
+
+      - name: Download the pinned Sparkle tools
+        id: sparkle
+        run: |
+          test "$(uname -m)" = arm64
+          archive="$RUNNER_TEMP/Sparkle-2.11.0.tar.xz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            'https://github.com/sparkle-project/Sparkle/releases/download/2.11.0/Sparkle-2.11.0.tar.xz' \
+            --output "$archive"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the local signing and prepare the signed appcast
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ZIP_SHA256: ${{ inputs.zip_sha256 }}
+          RELEASE_ARCHIVE: ${{ steps.archive.outputs.archive }}
+          SPARKLE_ARCHIVE: ${{ steps.sparkle.outputs.archive }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          sh packaging/macos/prepare-appcast.sh \
+            "$RELEASE_ARCHIVE" "$RELEASE_TAG" "$ZIP_SHA256" "$SPARKLE_ARCHIVE" "$RUNNER_TEMP/appcast"
+
+      - name: Save the signed appcast for review and manual attachment
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sparkle-appcast
+          path: |
+            ${{ runner.temp }}/appcast/appcast.xml
+            ${{ runner.temp }}/appcast/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

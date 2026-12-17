@@ -37,6 +37,16 @@
 
 피드와 업데이트 ZIP 모두 EdDSA 서명을 검증한다. 패키지 기반 업데이트와 서명 검증 실패 시 자동으로 풀리는 예외는 사용하지 않는다.
 
+### 첫 공개 릴리스: Apple 서명·공증은 로컬, Sparkle 서명은 Actions
+
+1. 릴리스 버전과 빌드 번호를 확정하고 Sparkle을 포함한 `.app`을 로컬에서 조립한다. Developer ID로 서명하고 Apple 공증을 받아 티켓을 붙인다. **Sparkle 없이 만들어 둔 예전 공증 ZIP은 이 절차에 사용하지 않는다.**
+2. 공증 티켓이 붙은 앱을 `ditto -c -k --sequesterRsrc --keepParent`로 `Mactivity-<버전>-macOS-arm64.zip`에 담고 SHA-256을 기록한다. GitHub에 `v<버전>` 태그의 **초안 릴리스**를 만들고 그 ZIP만 첨부한다.
+3. GitHub `main`에 [`Prepare Sparkle appcast`](../.github/workflows/sparkle-appcast.yml) 워크플로가 등록되어 있어야 한다. Actions에서 수동 실행하고 초안의 태그와 ZIP SHA-256을 입력한다. 워크플로는 초안의 ZIP, Apple 서명 팀과 공증 티켓, 번들의 버전·피드·공개키를 확인한다. 확인이 끝난 뒤 등록한 `SPARKLE_PRIVATE_KEY`로 ZIP과 피드에 Sparkle 서명을 만든다.
+4. Actions 결과물 `sparkle-appcast`에서 `appcast.xml`과 `SHA256SUMS`를 받는다. ZIP과 앱캐스트 파일을 대조하고 `appcast.xml`을 **같은 초안**에 첨부한다. 워크플로는 릴리스나 자산을 수정하거나 게시하지 않는다. 두 자산을 확인한 후 사람이 직접 게시하고 그 릴리스를 Latest로 지정한다.
+5. 게시 후 고정된 `releases/latest/download/appcast.xml`이 공개 접근되는지 확인하고, 이전 Sparkle 적용 빌드에서 업데이트를 검사한다. 첫 릴리스 전에는 로컬로 준비한 낮은 빌드 번호의 검증용 앱을 사용한다.
+
+이 워크플로는 기존 피드를 덮어쓰지 않도록 이미 공개된 릴리스가 있으면 중단한다. 이후에는 기존 앱캐스트를 유지한 채 새 항목을 추가하는 릴리스 흐름으로 전환한다. **Developer ID 인증서와 Apple 공증 자격 증명을 Actions로 옮기는 것은 그다음 단계**이며, 현재 워크플로에는 이 자격 증명을 넣지 않는다.
+
 ## 외부 전달 전 점검
 
 외부 배포가 승인된 별도 작업에서만 진행한다. 현재 단계에서는 인증서를 사용하지 않고, Apple에 제출하거나 배포 파일을 만들지 않는다.
