@@ -45,7 +45,23 @@
 4. Actions 결과물 `sparkle-appcast`에서 `appcast.xml`과 `SHA256SUMS`를 받는다. ZIP과 앱캐스트 파일을 대조하고 `appcast.xml`을 **같은 초안**에 첨부한다. 워크플로는 릴리스나 자산을 수정하거나 게시하지 않는다. 두 자산을 확인한 후 사람이 직접 게시하고 그 릴리스를 Latest로 지정한다.
 5. 게시 후 고정된 `releases/latest/download/appcast.xml`이 공개 접근되는지 확인하고, 이전 Sparkle 적용 빌드에서 업데이트를 검사한다. 첫 릴리스 전에는 로컬로 준비한 낮은 빌드 번호의 검증용 앱을 사용한다.
 
-이 워크플로는 기존 피드를 덮어쓰지 않도록 이미 공개된 릴리스가 있으면 중단한다. 이후에는 기존 앱캐스트를 유지한 채 새 항목을 추가하는 릴리스 흐름으로 전환한다. **Developer ID 인증서와 Apple 공증 자격 증명을 Actions로 옮기는 것은 그다음 단계**이며, 현재 워크플로에는 이 자격 증명을 넣지 않는다.
+이 워크플로는 첫 릴리스 전용이다. 기존 피드를 덮어쓰지 않도록 이미 공개된 릴리스가 있으면 중단한다.
+
+### 다음 릴리스: Actions에서 Developer ID 서명과 공증
+
+GitHub의 **Settings → Environments → `macos-release`**에 아래 환경 시크릿을 설정한다. 배포 브랜치는 `main`으로 제한한다. 인증서와 키는 로컬에서 준비하고, 원본이나 시크릿 값을 저장소·이슈·로그에 남기지 않는다.
+
+| 시크릿 | 값 |
+| --- | --- |
+| `APPLE_CERTIFICATE_P12_BASE64` | 팀 `397452Z366`의 Developer ID Application 인증서와 개인키를 포함하는 암호화된 `.p12` 파일 전체의 Base64 |
+| `APPLE_CERTIFICATE_PASSWORD` | `.p12` 내보내기 암호 |
+| `APPLE_NOTARY_KEY_BASE64` | Apple 공증에 사용할 App Store Connect 팀 API 키 `.p8` 파일 전체의 Base64 |
+| `APPLE_NOTARY_KEY_ID` | 해당 API 키 ID |
+| `APPLE_NOTARY_ISSUER_ID` | 해당 팀 API 키의 Issuer ID |
+
+`Cargo.toml` 버전을 확정한 `main`에서 **Build and notarize macOS ZIP**을 수동 실행한다. `build_number`에는 기존 공개 빌드 번호보다 큰 정수를 입력한다. 워크플로가 arm64 바이너리를 빌드하고, 임시 키체인에서 Developer ID로 서명한 뒤 Apple에 공증을 요청한다. 승인되면 앱에 티켓을 붙이고, 최종 ZIP을 다시 풀어 서명·티켓·Gatekeeper를 확인한다.
+
+성공한 실행의 `mactivity-notarized-macos-arm64` 산출물에는 `Mactivity-<버전>-mac-arm64.zip`, `SHA256SUMS`, `notarization.json`이 들어 있다. 이 워크플로는 릴리스·태그·앱캐스트를 생성하거나 게시하지 않는다. 후속 릴리스의 Sparkle 서명과 앱캐스트 갱신은 별도 단계에서 기존 항목을 보존하여 진행한다.
 
 ## 외부 전달 전 점검
 
