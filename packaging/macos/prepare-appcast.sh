@@ -6,12 +6,14 @@ fail() {
     exit 1
 }
 
-[ "$#" = 5 ] || fail "Usage: prepare-appcast.sh ZIP vX.Y.Z ZIP_SHA256 Sparkle-2.11.0.tar.xz OUTPUT_DIR"
+[ "$#" = 7 ] || fail "Usage: prepare-appcast.sh ZIP vX.Y.Z ZIP_SHA256 SPARKLE_ARCHIVE OUTPUT_DIR PREVIOUS_APPCAST REPAIR_LATEST"
 zip=$1
 tag=$2
 expected=$3
 sparkle=$4
 output=$5
+previous=$6
+repair=$7
 private_key=${SPARKLE_PRIVATE_KEY:-}
 unset SPARKLE_PRIVATE_KEY
 
@@ -21,7 +23,7 @@ printf '%s' "$expected" | LC_ALL=C grep -Eiq '^[0-9a-f]{64}$' || fail "Invalid Z
 [ "${#expected}" = 64 ] || fail "Invalid ZIP SHA-256."
 expected=$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')
 version=${tag#v}
-filename=Mactivity-"$version"-macOS-arm64.zip
+filename=Mactivity-"$version"-mac-arm64.zip
 [ "$(basename "$zip")" = "$filename" ] || fail "Expected $filename."
 [ ! -e "$output" ] || fail "The appcast output path already exists."
 
@@ -45,6 +47,26 @@ read_plist() {
 }
 
 [ "$(read_plist CFBundleShortVersionString "$plist")" = "$version" ] || fail "Bundle version does not match the tag."
+build=$(read_plist CFBundleVersion "$plist")
+case "$build" in ''|0*|*[!0-9]*) fail "Invalid bundle build number." ;; esac
+case "$repair" in true|false) ;; *) fail "Invalid repair mode." ;; esac
+if [ -n "$previous" ]; then
+    versions='/rss/channel/item/*[local-name()="version"]'
+    count=$(xmllint --nonet --xpath "count($versions)" "$previous")
+    items=$(xmllint --nonet --xpath 'count(/rss/channel/item)' "$previous")
+    [ "$count" -gt 0 ] && [ "$items" -eq "$count" ] || fail "The previous appcast must have one build number per item."
+    [ "$(xmllint --nonet --xpath "count($versions[not(number(.) = number(.))])" "$previous")" = 0 ] ||
+        fail "The previous appcast contains non-numeric build numbers."
+    if [ "$repair" = true ]; then
+        [ "$(xmllint --nonet --xpath "count($versions[.='$build'])" "$previous")" = 1 ] ||
+            fail "Repair must use a build already in the previous appcast."
+    else
+        [ "$(xmllint --nonet --xpath "count($versions[number(.) >= $build])" "$previous")" = 0 ] ||
+            fail "The new build number must be higher than all previous build numbers."
+    fi
+elif [ "$repair" = true ]; then
+    fail "Repair requires the previous appcast."
+fi
 for key in CFBundleIdentifier SUFeedURL SUPublicEDKey; do
     [ "$(read_plist "$key" "$plist")" = "$(read_plist "$key" "$template")" ] ||
         fail "The release has a different $key than the packaging template."
@@ -65,11 +87,15 @@ spctl --assess --type execute -v "$app"
 tar -xf "$sparkle" -C "$stage" ./bin/generate_appcast
 mkdir "$stage/updates"
 cp "$zip" "$stage/updates/$filename"
+if [ -n "$previous" ]; then
+    cp "$previous" "$stage/updates/appcast.xml"
+fi
 prefix="https://github.com/jinzer0/Mactivity/releases/download/$tag/"
 test -n "$private_key" || fail "SPARKLE_PRIVATE_KEY is not available."
 printf '%s\n' "$private_key" |
     "$stage/bin/generate_appcast" \
-        --ed-key-file - --download-url-prefix "$prefix" "$stage/updates"
+        --ed-key-file - --maximum-versions 0 --maximum-deltas 0 \
+        --download-url-prefix "$prefix" "$stage/updates"
 
 appcast="$stage/updates/appcast.xml"
 unset private_key

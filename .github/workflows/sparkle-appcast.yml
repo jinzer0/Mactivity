@@ -8,9 +8,13 @@ on:
         required: true
         type: string
       zip_sha256:
-        description: SHA-256 of the locally notarized and stapled ZIP
+        description: SHA-256 of the notarized and stapled ZIP
         required: true
         type: string
+      repair_latest:
+        description: Regenerate the current Latest feed from its existing ZIP only
+        type: boolean
+        default: false
 
 permissions:
   # Draft releases are visible only to clients with push access.
@@ -22,7 +26,7 @@ concurrency:
 
 jobs:
   appcast:
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'jinzer0/Mactivity' && github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 15
     steps:
@@ -31,46 +35,61 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download the notarized ZIP from the draft
+      - name: Download the notarized ZIP and previous appcast
         id: archive
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           ZIP_SHA256: ${{ inputs.zip_sha256 }}
+          REPAIR_LATEST: ${{ inputs.repair_latest }}
         with:
           script: |
             const fs = require('node:fs/promises');
             const path = require('node:path');
-            const { RELEASE_TAG: tag, ZIP_SHA256: hash } = process.env;
+            const { RELEASE_TAG: tag, ZIP_SHA256: hash, REPAIR_LATEST } = process.env;
+            const repair = REPAIR_LATEST === 'true';
             if (!/^v\d+\.\d+\.\d+$/.test(tag) || tag !== tag.trim() || !/^[a-f0-9]{64}$/i.test(hash) || hash.length !== 64) {
-              core.setFailed('Expected a vX.Y.Z tag and a 64-character ZIP SHA-256.');
-              return;
+              throw Error('Expected a vX.Y.Z tag and a 64-character ZIP SHA-256.');
             }
             const releases = await github.paginate(github.rest.repos.listReleases, context.repo);
-            if (releases.some(release => !release.draft)) {
-              core.setFailed('This workflow is only for the first release; preserve the existing appcast for subsequent releases.');
-              return;
+            const latest = releases.some(release => !release.draft)
+              ? (await github.rest.repos.getLatestRelease(context.repo)).data
+              : null;
+            if (repair && latest?.tag_name !== tag) {
+              throw Error('Repair can only use the existing ZIP from the current Latest release.');
             }
-            const release = releases.find(release => release.draft && !release.prerelease && release.tag_name === tag);
-            const name = `Mactivity-${tag.slice(1)}-macOS-arm64.zip`;
-            const asset = release?.assets.find(asset => asset.name === name && asset.state === 'uploaded');
-            if (!asset) {
-              core.setFailed(`Draft ${tag} must contain ${name}.`);
-              return;
+            if (!repair && latest) {
+              const oldVersion = latest.tag_name;
+              if (!/^v\d+\.\d+\.\d+$/.test(oldVersion)) throw Error('Invalid Latest tag.');
+              const previous = oldVersion.slice(1).split('.').map(BigInt);
+              const next = tag.slice(1).split('.').map(BigInt);
+              const index = next.findIndex((part, i) => part !== previous[i]);
+              if (index < 0 || next[index] < previous[index]) throw Error('The draft tag must be newer than Latest.');
             }
-            if (asset.size > 100 * 1024 * 1024) {
-              core.setFailed('Release ZIP exceeds the 100 MiB limit.');
-              return;
+            const release = repair ? latest : releases.find(r => r.draft && !r.prerelease && r.tag_name === tag);
+            const name = `Mactivity-${tag.slice(1)}-mac-arm64.zip`;
+            const asset = release?.assets.find(a => a.name === name && a.state === 'uploaded');
+            if (!asset || asset.digest !== `sha256:${hash.toLowerCase()}`) {
+              throw Error(`${tag} must contain ${name} with the supplied SHA-256.`);
             }
-            const response = await github.rest.repos.getReleaseAsset({
-              ...context.repo,
-              asset_id: asset.id,
-              headers: { accept: 'application/octet-stream' },
-            });
             const directory = await fs.mkdtemp(path.join(process.env.RUNNER_TEMP, 'mactivity-appcast-'));
+            async function download(asset, destination, maxSize) {
+              if (!asset || asset.size < 1 || asset.size > maxSize) throw Error('Missing or invalid release asset.');
+              const { data } = await github.rest.repos.getReleaseAsset({
+                ...context.repo, asset_id: asset.id, headers: { accept: 'application/octet-stream' },
+              });
+              const bytes = Buffer.from(data);
+              if (bytes.length !== asset.size) throw Error(`Unexpected download size for ${asset.name}.`);
+              await fs.writeFile(destination, bytes, { flag: 'wx' });
+            }
             const archive = path.join(directory, name);
-            await fs.writeFile(archive, Buffer.from(response.data), { flag: 'wx' });
+            await download(asset, archive, 100 * 1024 * 1024);
             core.setOutput('archive', archive);
+            if (latest) {
+              const previous = path.join(directory, 'appcast.xml');
+              await download(latest.assets.find(a => a.name === 'appcast.xml' && a.state === 'uploaded'), previous, 2 * 1024 * 1024);
+              core.setOutput('previous', previous);
+            }
 
       - name: Download the pinned Sparkle tools
         id: sparkle
@@ -82,16 +101,19 @@ jobs:
             --output "$archive"
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
 
-      - name: Verify the local signing and prepare the signed appcast
+      - name: Verify the ZIP and prepare the signed appcast
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           ZIP_SHA256: ${{ inputs.zip_sha256 }}
           RELEASE_ARCHIVE: ${{ steps.archive.outputs.archive }}
           SPARKLE_ARCHIVE: ${{ steps.sparkle.outputs.archive }}
+          PREVIOUS_APPCAST: ${{ steps.archive.outputs.previous }}
+          REPAIR_LATEST: ${{ inputs.repair_latest }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           sh packaging/macos/prepare-appcast.sh \
-            "$RELEASE_ARCHIVE" "$RELEASE_TAG" "$ZIP_SHA256" "$SPARKLE_ARCHIVE" "$RUNNER_TEMP/appcast"
+            "$RELEASE_ARCHIVE" "$RELEASE_TAG" "$ZIP_SHA256" "$SPARKLE_ARCHIVE" "$RUNNER_TEMP/appcast" \
+            "$PREVIOUS_APPCAST" "$REPAIR_LATEST"
 
       - name: Save the signed appcast for review and manual attachment
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -45,7 +45,7 @@
 4. Actions 결과물 `sparkle-appcast`에서 `appcast.xml`과 `SHA256SUMS`를 받는다. ZIP과 앱캐스트 파일을 대조하고 `appcast.xml`을 **같은 초안**에 첨부한다. 워크플로는 릴리스나 자산을 수정하거나 게시하지 않는다. 두 자산을 확인한 후 사람이 직접 게시하고 그 릴리스를 Latest로 지정한다.
 5. 게시 후 고정된 `releases/latest/download/appcast.xml`이 공개 접근되는지 확인하고, 이전 Sparkle 적용 빌드에서 업데이트를 검사한다. 첫 릴리스 전에는 로컬로 준비한 낮은 빌드 번호의 검증용 앱을 사용한다.
 
-이 워크플로는 첫 릴리스 전용이다. 기존 피드를 덮어쓰지 않도록 이미 공개된 릴리스가 있으면 중단한다.
+이 작업을 첫 릴리스 이후에도 사용한다. 배포 ZIP 이름은 `Mactivity-<버전>-mac-arm64.zip`으로 통일한다.
 
 ### 다음 릴리스: Actions에서 Developer ID 서명과 공증
 
@@ -61,7 +61,13 @@ GitHub의 **Settings → Environments → `macos-release`**에 아래 환경 시
 
 `Cargo.toml` 버전을 확정한 `main`에서 **Build and notarize macOS ZIP and DMG**를 수동 실행한다. `build_number`에는 기존 공개 빌드 번호보다 큰 정수를 입력한다. 워크플로가 arm64 앱과 DMG를 Developer ID로 서명하고 각각 공증한다. 앱과 DMG에 공증 티켓을 붙인 뒤 최종 산출물의 서명·티켓·Gatekeeper 판정을 확인한다.
 
-성공한 실행의 `mactivity-notarized-macos-arm64` 산출물에는 `Mactivity-<버전>-mac-arm64.zip`, `Mactivity-<버전>-mac-arm64.dmg`, `SHA256SUMS`, 공증 결과 두 개가 들어 있다. DMG는 직접 설치용이다. Finder에서 열고 `Mactivity.app`을 `Applications`로 드래그하면 된다. ZIP은 Sparkle 업데이트에 사용한다. 이 워크플로는 릴리스·태그·앱캐스트를 생성하거나 게시하지 않는다. 후속 릴리스의 Sparkle 서명과 앱캐스트 갱신은 별도 단계에서 기존 항목을 보존하여 진행한다.
+성공한 실행의 `mactivity-notarized-macos-arm64` 산출물에는 `Mactivity-<버전>-mac-arm64.zip`, `Mactivity-<버전>-mac-arm64.dmg`, `SHA256SUMS`, 공증 결과 두 개가 들어 있다. DMG는 직접 설치용이다. Finder에서 열고 `Mactivity.app`을 `Applications`로 드래그하면 된다. ZIP은 Sparkle 업데이트에 사용한다. 이 워크플로는 릴리스·태그·앱캐스트를 생성하거나 게시하지 않는다.
+
+### 다음 릴리스의 앱캐스트 갱신
+
+새 버전의 GitHub 초안에 ZIP과 DMG를 첨부한 뒤 **Prepare Sparkle appcast**를 초안 태그와 ZIP SHA-256으로 수동 실행한다. `repair_latest`는 끈 채 실행한다. 워크플로는 최신 공개 앱캐스트를 기반으로 기존 항목과 다운로드 주소를 보존하고, 더 높은 빌드 번호의 새 항목을 추가한다. 생성된 `appcast.xml`을 초안에 첨부한 뒤 검토하고 게시한다. Sparkle은 DMG가 아니라 ZIP을 업데이트에 사용한다.
+
+`repair_latest`는 현재 Latest의 ZIP을 바꾸지 않고 그 릴리스의 앱캐스트를 다시 만들 때만 쓴다. 결과물은 자동으로 공개되지 않는다.
 
 ## 외부 전달 전 점검
 
