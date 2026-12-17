@@ -1,4 +1,4 @@
-name: Build and notarize macOS ZIP
+name: Build and notarize macOS ZIP and DMG
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ jobs:
     if: github.repository == 'jinzer0/Mactivity' && github.ref == 'refs/heads/main'
     runs-on: macos-15
     environment: macos-release
-    timeout-minutes: 60
+    timeout-minutes: 85
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +43,7 @@ jobs:
             'https://github.com/sparkle-project/Sparkle/releases/download/2.11.0/Sparkle-2.11.0.tar.xz' \
             --output "$RUNNER_TEMP/Sparkle-2.11.0.tar.xz"
 
-      - name: Sign, notarize, staple and recheck the final ZIP
+      - name: Sign, notarize and verify the ZIP and DMG
         env:
           BUILD_NUMBER: ${{ inputs.build_number }}
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
@@ -59,7 +59,9 @@ jobs:
           name: mactivity-notarized-macos-arm64
           path: |
             ${{ runner.temp }}/mactivity-dist/*.zip
+            ${{ runner.temp }}/mactivity-dist/*.dmg
             ${{ runner.temp }}/mactivity-dist/SHA256SUMS
             ${{ runner.temp }}/mactivity-dist/notarization.json
+            ${{ runner.temp }}/mactivity-dist/dmg-notarization.json
           if-no-files-found: error
           retention-days: 7

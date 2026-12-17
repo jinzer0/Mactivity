@@ -59,9 +59,9 @@ GitHub의 **Settings → Environments → `macos-release`**에 아래 환경 시
 | `APPLE_NOTARY_KEY_ID` | 해당 API 키 ID |
 | `APPLE_NOTARY_ISSUER_ID` | 해당 팀 API 키의 Issuer ID |
 
-`Cargo.toml` 버전을 확정한 `main`에서 **Build and notarize macOS ZIP**을 수동 실행한다. `build_number`에는 기존 공개 빌드 번호보다 큰 정수를 입력한다. 워크플로가 arm64 바이너리를 빌드하고, 임시 키체인에서 Developer ID로 서명한 뒤 Apple에 공증을 요청한다. 승인되면 앱에 티켓을 붙이고, 최종 ZIP을 다시 풀어 서명·티켓·Gatekeeper를 확인한다.
+`Cargo.toml` 버전을 확정한 `main`에서 **Build and notarize macOS ZIP and DMG**를 수동 실행한다. `build_number`에는 기존 공개 빌드 번호보다 큰 정수를 입력한다. 워크플로가 arm64 앱과 DMG를 Developer ID로 서명하고 각각 공증한다. 앱과 DMG에 공증 티켓을 붙인 뒤 최종 산출물의 서명·티켓·Gatekeeper 판정을 확인한다.
 
-성공한 실행의 `mactivity-notarized-macos-arm64` 산출물에는 `Mactivity-<버전>-mac-arm64.zip`, `SHA256SUMS`, `notarization.json`이 들어 있다. 이 워크플로는 릴리스·태그·앱캐스트를 생성하거나 게시하지 않는다. 후속 릴리스의 Sparkle 서명과 앱캐스트 갱신은 별도 단계에서 기존 항목을 보존하여 진행한다.
+성공한 실행의 `mactivity-notarized-macos-arm64` 산출물에는 `Mactivity-<버전>-mac-arm64.zip`, `Mactivity-<버전>-mac-arm64.dmg`, `SHA256SUMS`, 공증 결과 두 개가 들어 있다. DMG는 직접 설치용이다. Finder에서 열고 `Mactivity.app`을 `Applications`로 드래그하면 된다. ZIP은 Sparkle 업데이트에 사용한다. 이 워크플로는 릴리스·태그·앱캐스트를 생성하거나 게시하지 않는다. 후속 릴리스의 Sparkle 서명과 앱캐스트 갱신은 별도 단계에서 기존 항목을 보존하여 진행한다.
 
 ## 외부 전달 전 점검
 

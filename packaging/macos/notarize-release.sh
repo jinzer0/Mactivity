@@ -53,13 +53,12 @@ SPARKLE_ARCHIVE="$RUNNER_TEMP/Sparkle-2.11.0.tar.xz" \
 app="${CARGO_TARGET_DIR:-target}/aarch64-apple-darwin/release/Mactivity.app"
 version=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
 case "$version" in ''|*[!0-9.]*) echo 'Expected a numeric release version.' >&2; exit 1 ;; esac
-filename="Mactivity-$version-mac-arm64.zip"
+filename="Mactivity-$version-mac-arm64"
 
 ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/submission.zip"
 xcrun notarytool submit "$stage/submission.zip" \
     --key "$stage/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" \
     --wait --timeout 25m --output-format json > "$stage/notarization.json"
-rm "$stage/notary.p8"
 status=$(plutil -extract status raw -o - "$stage/notarization.json")
 if [ "$status" != Accepted ]; then
     printf 'Apple notarization status: %s (submission %s)\n' \
@@ -69,12 +68,24 @@ fi
 xcrun stapler staple "$app"
 
 mkdir "$stage/dist" "$stage/verified"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/dist/$filename"
-ditto -x -k "$stage/dist/$filename" "$stage/verified"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/dist/$filename.zip"
+ditto -x -k "$stage/dist/$filename.zip" "$stage/verified"
 verified="$stage/verified/Mactivity.app"
 codesign --verify --deep --strict "$verified"
 xcrun stapler validate "$verified"
 spctl --assess --type execute -v "$verified"
-(cd "$stage/dist" && shasum -a 256 "$filename" > SHA256SUMS)
+image="$stage/dist/$filename.dmg"
+sh packaging/macos/build-dmg.sh "$app" "$image" "$identity"
+xcrun notarytool submit "$image" \
+    --key "$stage/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" \
+    --wait --timeout 25m --output-format json > "$stage/dmg-notarization.json"
+rm "$stage/notary.p8"
+[ "$(plutil -extract status raw -o - "$stage/dmg-notarization.json")" = Accepted ]
+xcrun stapler staple "$image"
+xcrun stapler validate "$image"
+codesign --verify --strict "$image"
+spctl --assess --type open --context context:primary-signature -v "$image"
+(cd "$stage/dist" && shasum -a 256 "$filename.zip" "$filename.dmg" > SHA256SUMS)
 cp "$stage/notarization.json" "$stage/dist/"
+cp "$stage/dmg-notarization.json" "$stage/dist/"
 mv "$stage/dist" "$out"
