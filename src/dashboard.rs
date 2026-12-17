@@ -1,0 +1,1653 @@
+mod detail;
+mod network;
+mod overview;
+mod settings;
+mod storage;
+mod visual;
+
+use crate::dashboard_model::{ClockError, DashboardSample, Resource, Tab, WindowState};
+use gpui_kit::component::{
+    Disableable, Icon, IconName, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex,
+    input::{InputEvent, InputState},
+    switch::Switch,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+#[cfg(all(test, debug_assertions))]
+use mactivity::sampling::Activity;
+use mactivity::{apps::Owner, sampling::SampleInterval};
+pub(crate) use settings::ShowSettings;
+use settings::{SettingsEvent, SettingsPanel, SettingsPresentation, interval_label};
+use std::{collections::BTreeMap, sync::Arc};
+use visual::{Metrics, hint, title};
+
+gpui_kit::actions!(
+    mactivity_dashboard,
+    [
+        ShowDashboard,
+        ShowCpu,
+        ShowGpu,
+        ShowRam,
+        ShowBattery,
+        ShowNetwork,
+        ShowStorage,
+        FindApp,
+        ReturnToApp
+    ]
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DashboardEvent {
+    AdvancedSensors(bool),
+    IntervalChanged(SampleInterval),
+    #[cfg(all(test, debug_assertions))]
+    ActivityChanged(Activity),
+}
+
+pub(crate) struct DashboardView {
+    focus: FocusHandle,
+    inspector: FocusHandle,
+    search: [Entity<InputState>; 3],
+    _search_events: [Subscription; 3],
+    rows: BTreeMap<Owner, FocusHandle>,
+    latest: Option<Arc<Result<DashboardSample, ClockError>>>,
+    state: WindowState,
+    scroll: ScrollHandle,
+    app_scroll: ScrollHandle,
+    advanced: bool,
+    settings: SettingsPanel,
+    interval: SampleInterval,
+    save_failed: bool,
+    #[cfg(all(test, debug_assertions))]
+    activity: Activity,
+}
+
+impl EventEmitter<DashboardEvent> for DashboardView {}
+
+impl DashboardView {
+    pub(crate) fn clear_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.latest = None;
+        cx.notify();
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_interval(SampleInterval::default(), window, cx)
+    }
+
+    pub(crate) fn with_interval(
+        interval: SampleInterval,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let search = Resource::ALL
+            .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("앱, 프로세스 또는 PID")));
+        let search_events = Resource::ALL.map(|resource| {
+            cx.subscribe_in(
+                &search[resource_index(resource)],
+                window,
+                move |this, _, event, window, cx| {
+                    if this.resource() != Some(resource) {
+                        return;
+                    }
+                    match event {
+                        InputEvent::Change => {
+                            this.app_scroll.set_offset(Point::default());
+                            cx.notify();
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            if let Some(owner) = this.visible_owners(cx).into_iter().next() {
+                                this.select_row(owner, false, window, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+            )
+        });
+        Self {
+            focus,
+            inspector: cx.focus_handle().tab_stop(true),
+            search,
+            _search_events: search_events,
+            rows: BTreeMap::new(),
+            latest: None,
+            state: WindowState::default(),
+            scroll: ScrollHandle::new(),
+            app_scroll: ScrollHandle::new(),
+            advanced: false,
+            settings: SettingsPanel::new(cx),
+            interval,
+            save_failed: false,
+            #[cfg(all(test, debug_assertions))]
+            activity: Activity::Foreground,
+        }
+    }
+
+    pub(crate) fn update_snapshot(
+        &mut self,
+        update: Arc<Result<DashboardSample, ClockError>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|last| Arc::ptr_eq(last, &update))
+        {
+            return;
+        }
+        if let Ok(sample) = update.as_ref() {
+            self.state.apply(sample);
+            if sample.apps_reason().is_none() {
+                self.rows.retain(|owner, _| {
+                    sample.app(owner).is_some()
+                        || Resource::ALL
+                            .into_iter()
+                            .any(|r| self.state.selected_app(r) == Some(owner))
+                });
+                for app in sample.apps() {
+                    self.rows
+                        .entry(app.owner().clone())
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                }
+            }
+        }
+        self.latest = Some(update);
+        cx.notify();
+    }
+
+    // Retained for the frozen event-deduplication test, never a scheduling input.
+    #[cfg(all(test, debug_assertions))]
+    pub(crate) fn report_activity(&mut self, activity: Activity, cx: &mut Context<Self>) {
+        if self.activity != activity {
+            self.activity = activity;
+            cx.emit(DashboardEvent::ActivityChanged(activity));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn report_save(
+        &mut self,
+        interval: SampleInterval,
+        failed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if interval == self.interval && self.save_failed != failed {
+            self.save_failed = failed;
+            cx.notify();
+        }
+    }
+
+    fn settings_event(
+        &mut self,
+        event: &SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SettingsEvent::Select(interval) => {
+                if *interval == self.interval {
+                    return;
+                }
+                self.interval = *interval;
+                self.save_failed = false;
+                cx.emit(DashboardEvent::IntervalChanged(*interval));
+            }
+            SettingsEvent::Dismiss => self.settings.close(&self.focus, window, cx),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn bind_keys(cx: &mut App) {
+        SettingsPanel::bind_keys(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-,", ShowSettings, Some("MactivityDashboard")),
+            KeyBinding::new("cmd-1", ShowDashboard, Some("MactivityDashboard")),
+            KeyBinding::new("cmd-2", ShowCpu, Some("MactivityDashboard")),
+            KeyBinding::new("cmd-3", ShowGpu, Some("MactivityDashboard")),
+            KeyBinding::new("cmd-4", ShowRam, Some("MactivityDashboard")),
+            KeyBinding::new("cmd-5", ShowBattery, Some("MactivityDashboard")),
+            KeyBinding::new("cmd-6", ShowNetwork, Some("MactivityDashboard")),
+            KeyBinding::new("cmd-7", ShowStorage, Some("MactivityDashboard")),
+            KeyBinding::new("cmd-f", FindApp, Some("MactivityDashboard")),
+            KeyBinding::new("escape", ReturnToApp, Some("MactivityInspector")),
+        ]);
+    }
+
+    fn sample(&self) -> Option<&DashboardSample> {
+        self.latest.as_deref()?.as_ref().ok()
+    }
+
+    fn resource(&self) -> Option<Resource> {
+        match self.state.tab() {
+            Tab::Cpu => Some(Resource::Cpu),
+            Tab::Gpu => Some(Resource::Gpu),
+            Tab::Ram => Some(Resource::Ram),
+            _ => None,
+        }
+    }
+
+    fn visible_owners(&self, cx: &App) -> Vec<Owner> {
+        match (self.resource(), self.sample()) {
+            (Some(r), Some(sample)) => self
+                .state
+                .rows(r, sample, &self.search_for(r).read(cx).value())
+                .into_iter()
+                .map(|app| app.owner().clone())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn search_for(&self, resource: Resource) -> &Entity<InputState> {
+        &self.search[resource_index(resource)]
+    }
+
+    fn switch_to(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.is_open() && tab != self.state.tab() {
+            self.state.set_tab(tab);
+            self.scroll.set_offset(Point::default());
+            self.app_scroll.set_offset(Point::default());
+            self.focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn select_row(
+        &mut self,
+        owner: Owner,
+        inspect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(resource) = self.resource() {
+            self.state.select_app(resource, owner.clone());
+            if inspect {
+                self.inspector.focus(window, cx);
+            } else {
+                self.focus_row(&owner, window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn return_to_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(resource) = self.resource() {
+            if let Some(owner) = self.state.selected_app(resource)
+                && self.focus_row(owner, window, cx)
+            {
+                cx.notify();
+                return;
+            }
+            self.search_for(resource)
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn focus_row(&self, owner: &Owner, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(index) = self
+            .visible_owners(cx)
+            .iter()
+            .position(|visible| visible == owner)
+            && let Some(row) = self.rows.get(owner)
+        {
+            self.app_scroll.scroll_to_item(index);
+            row.focus(window, cx);
+            return true;
+        }
+        false
+    }
+}
+
+impl Render for DashboardView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.state.tab();
+        let metrics = Metrics::new(window, cx);
+        let narrow = metrics.stacked(window);
+        let page = match (tab, self.sample()) {
+            (Tab::Dashboard, sample) => self
+                .overview(sample, narrow, metrics, cx)
+                .into_any_element(),
+            (Tab::Battery, sample) => overview::battery(sample, narrow, metrics).into_any_element(),
+            (Tab::Network, sample) => network::page(sample, metrics).into_any_element(),
+            (Tab::Storage, sample) => storage::page(sample, metrics).into_any_element(),
+            (_, sample) => self
+                .resource_page(
+                    self.resource().expect("three resource tabs"),
+                    sample,
+                    metrics.inspector_stacked(window),
+                    metrics,
+                    cx,
+                )
+                .into_any_element(),
+        };
+        let sensors = v_flex()
+            .gap_1()
+            .p_2()
+            .border_t_1()
+            .border_color(metrics.border)
+            .child(
+                Switch::new("advanced-sensors")
+                    .label("고급 센서")
+                    .small()
+                    .disabled(self.settings.is_open())
+                    .color(metrics.trace(Resource::Cpu))
+                    .checked(self.advanced)
+                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                        if this.advanced != *checked {
+                            this.advanced = *checked;
+                            cx.emit(DashboardEvent::AdvancedSensors(*checked));
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(hint(metrics, "이 실행에서만 적용"));
+        let rail = v_flex()
+            .w(visual::RAIL_WIDTH)
+            .flex_shrink_0()
+            .min_h_0()
+            .gap_1()
+            .p_3()
+            .bg(metrics.rail)
+            .text_color(metrics.rail_text)
+            .border_r_1()
+            .border_color(metrics.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_3()
+                    .child(
+                        Icon::new(assets::IconName::Activity)
+                            .size_6()
+                            .text_color(metrics.trace(Resource::Cpu)),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Mactivity"),
+                    ),
+            )
+            .child(hint(metrics, "모니터링").px_2().pt_3().pb_1())
+            .children(Tab::ALL.into_iter().map(|target| {
+                Button::new(format!("nav-{}", tab_name(target)))
+                    .ghost()
+                    .disabled(self.settings.is_open())
+                    .w_full()
+                    .selected(target == tab)
+                    .when(target == tab, |b| {
+                        b.bg(metrics.trace(Resource::Cpu).opacity(0.14))
+                    })
+                    .accessibility_label(tab_name(target))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(Icon::new(tab_icon(target)).size_4())
+                            .child(tab_name(target)),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.switch_to(target, window, cx)),
+                    )
+            }))
+            .child(div().flex_1())
+            .child(sensors);
+        let status = match self.latest.as_deref() {
+            None => Some("측정 대기 중"),
+            Some(Err(_)) => Some("표본 시각 오류 · 다음 측정 대기 중"),
+            Some(Ok(_)) => None,
+        };
+        let cadence = interval_label(self.interval);
+        let settings = self.settings.render(
+            SettingsPresentation::new(metrics, self.interval, self.save_failed),
+            cx.listener(Self::settings_event),
+        );
+        let header = h_flex()
+            .flex_shrink_0()
+            .gap_3()
+            .justify_between()
+            .px_6()
+            .pt_3()
+            .when(!metrics.compact, |d| d.px_7().pt_6())
+            .child(title(tab_name(tab)))
+            .child(
+                hint(metrics, format!("갱신 간격 · {cadence}"))
+                    .id("sampling-interval")
+                    .role(Role::Label)
+                    .aria_value(cadence)
+                    .test_support(),
+            );
+        let mut content = v_flex()
+            .gap_2()
+            .px_6()
+            .pt_2()
+            .pb_3()
+            .when(!metrics.compact, |d| d.gap_5().px_7().pt_5().pb_6());
+        if let Some(status) = status {
+            content = content.child(
+                hint(metrics, status)
+                    .id("sample-status")
+                    .role(Role::Status)
+                    .test_support(),
+            );
+        }
+        content = content.child(page);
+        h_flex()
+            .id("dashboard-view")
+            .track_focus(&self.focus)
+            .key_context("MactivityDashboard")
+            .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
+                this.settings.open(this.interval, window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ShowDashboard, win, cx| {
+                this.switch_to(Tab::Dashboard, win, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowCpu, win, cx| this.switch_to(Tab::Cpu, win, cx)))
+            .on_action(cx.listener(|this, _: &ShowGpu, win, cx| this.switch_to(Tab::Gpu, win, cx)))
+            .on_action(cx.listener(|this, _: &ShowRam, win, cx| this.switch_to(Tab::Ram, win, cx)))
+            .on_action(
+                cx.listener(|this, _: &ShowBattery, win, cx| this.switch_to(Tab::Battery, win, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowNetwork, win, cx| this.switch_to(Tab::Network, win, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ShowStorage, win, cx| this.switch_to(Tab::Storage, win, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FindApp, win, cx| {
+                if !this.settings.is_open()
+                    && let Some(resource) = this.resource()
+                    && this.sample().is_some()
+                {
+                    this.search_for(resource)
+                        .read(cx)
+                        .focus_handle(cx)
+                        .focus(win, cx);
+                }
+            }))
+            .size_full()
+            .items_stretch()
+            .bg(metrics.background)
+            .text_color(metrics.text)
+            .child(rail)
+            .child(
+                v_flex().flex_1().min_w_0().min_h_0().child(header).child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .id("dashboard-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .child(content),
+                        )
+                        .children(settings),
+                ),
+            )
+    }
+}
+
+fn tab_name(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Dashboard => "Dashboard",
+        Tab::Cpu => "CPU",
+        Tab::Gpu => "GPU",
+        Tab::Ram => "RAM",
+        Tab::Battery => "Battery",
+        Tab::Network => "Network",
+        Tab::Storage => "Storage",
+    }
+}
+
+fn tab_icon(tab: Tab) -> IconName {
+    match tab {
+        Tab::Dashboard => IconName::LayoutDashboard,
+        Tab::Cpu => IconName::Cpu,
+        Tab::Gpu => IconName::Frame,
+        Tab::Ram => IconName::MemoryStick,
+        Tab::Battery => IconName::Battery,
+        Tab::Network => IconName::Network,
+        Tab::Storage => IconName::HardDrive,
+    }
+}
+
+fn resource_tab(resource: Resource) -> Tab {
+    match resource {
+        Resource::Cpu => Tab::Cpu,
+        Resource::Gpu => Tab::Gpu,
+        Resource::Ram => Tab::Ram,
+    }
+}
+
+fn resource_index(resource: Resource) -> usize {
+    match resource {
+        Resource::Cpu => 0,
+        Resource::Gpu => 1,
+        Resource::Ram => 2,
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::{DashboardEvent, DashboardView};
+    use crate::{
+        dashboard_model::{DashboardStream, ProducerFrame},
+        fixtures::{FixtureKind, FixtureStep, FixtureStream},
+    };
+    use gpui_kit::{
+        AnyWindowHandle, AppContext, Bounds, Entity, ScrollDelta, TestAppContext, WindowBounds,
+        WindowOptions, point, px, size, test::TestWindowExt,
+    };
+    use mactivity::{
+        apps::{AppGroup, AppSnapshot, Owner, ProcessRow, Usage},
+        metrics::{Method, Missing, Observation, ProcessId, Reading, Stamp, Unit, Window},
+        sampling::Activity,
+        system::{
+            Interface, InterfaceKind, NativeSample, TransferSample, TransferScope, select_network,
+        },
+    };
+    use std::time::{Duration, Instant};
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    fn open(
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Entity<DashboardView>,
+        FixtureStream,
+        Instant,
+    ) {
+        let fixture = FixtureStream::new(FixtureKind::parse("cpu40").unwrap());
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            DashboardView::bind_keys(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1100.), px(720.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| DashboardView::new(window, cx)),
+            )
+            .unwrap()
+        });
+        (window, view, fixture, Instant::now())
+    }
+
+    fn publish(
+        cx: &mut TestAppContext,
+        view: &Entity<DashboardView>,
+        fixture: &mut FixtureStream,
+        at: Instant,
+    ) {
+        let result = Arc::new(fixture.sample(Stamp { at, epoch: 1 }));
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+    }
+
+    fn rank_crossover_at(cx: &mut TestAppContext, width: f32, height: f32) {
+        const BROWSER: &str = "app-row:/Fixture/Browser.app";
+        const EDITOR: &str = "app-row:/Fixture/Editor.app";
+        let (window, view, mut fixture, at) = open(cx);
+        cx.simulate_window_resize(window, size(px(width), px(height)));
+        let resources = [
+            ("cmd-2", "CPU", ["24%", "3%"], ["6%", "32%"]),
+            ("cmd-3", "GPU", ["—", "—"], ["—", "—"]),
+            (
+                "cmd-4",
+                "RAM",
+                ["1000 MB", "2000 MB"],
+                ["3000 MB", "800 MB"],
+            ),
+        ];
+        for (index, (key, title, steady, crossover)) in resources.into_iter().enumerate() {
+            let now = at + Duration::from_secs(2 * index as u64);
+            fixture.set_next(FixtureStep::Steady);
+            publish(cx, &view, &mut fixture, now);
+            let browser_first = cx
+                .update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    assert_eq!(window.viewport_size(), size(px(width), px(height)));
+                    window.press(key, cx);
+                    assert_eq!(window.find("view-title").label(), Some(title));
+                    let browser = window.find(BROWSER);
+                    let editor = window.find(EDITOR);
+                    assert!(
+                        browser.label().unwrap().contains(steady[0]),
+                        "{title}: Browser"
+                    );
+                    assert!(
+                        editor.label().unwrap().contains(steady[1]),
+                        "{title}: Editor"
+                    );
+                    let before = browser.bounds().origin.y;
+                    let after = editor.bounds().origin.y;
+                    assert_ne!(before, after, "{title}: separate list rows");
+                    window.click(BROWSER, cx);
+                    let inspector = window.find("process-inspector");
+                    assert_eq!(inspector.label(), Some("Browser"));
+                    assert_eq!(inspector.focused(), Some(true));
+                    before < after
+                })
+                .unwrap();
+
+            fixture.set_next(FixtureStep::RankCrossover);
+            publish(cx, &view, &mut fixture, now + Duration::from_secs(1));
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let browser = window.find(BROWSER);
+                let editor = window.find(EDITOR);
+                assert_eq!(
+                    browser.bounds().origin.y < editor.bounds().origin.y,
+                    browser_first,
+                    "{title}: existing rows retain order when values cross"
+                );
+                assert!(
+                    browser.label().unwrap().contains(crossover[0]),
+                    "{title}: Browser"
+                );
+                assert!(
+                    editor.label().unwrap().contains(crossover[1]),
+                    "{title}: Editor"
+                );
+                assert_eq!(window.find("process-inspector").label(), Some("Browser"));
+                assert_eq!(window.find("process-inspector").focused(), Some(true));
+                window.press("cmd-f", cx);
+                window.input("Renderer Helper", cx);
+                assert!(
+                    window.try_find(EDITOR).is_none(),
+                    "{title}: process-name filter"
+                );
+                window.press("cmd-a", cx);
+                window.press("backspace", cx);
+                assert!(
+                    window.find(EDITOR).visible(),
+                    "{title}: clear restores Editor"
+                );
+                assert_eq!(window.find("process-inspector").label(), Some("Browser"));
+                window.click(BROWSER, cx);
+                window.press("escape", cx);
+                assert_eq!(window.find("process-inspector").focused(), Some(false));
+                assert_eq!(
+                    window.find(BROWSER).focused(),
+                    Some(true),
+                    "{title}: same owner"
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn wide_resource_views_keep_browser_focused_and_rows_stable_on_crossover(
+        cx: &mut TestAppContext,
+    ) {
+        rank_crossover_at(cx, 1100., 720.);
+    }
+
+    #[gpui_kit::test]
+    fn narrow_resource_views_keep_browser_focused_and_rows_stable_on_crossover(
+        cx: &mut TestAppContext,
+    ) {
+        rank_crossover_at(cx, 720., 600.);
+    }
+
+    #[gpui_kit::test]
+    fn dashboard_cards_reflow_and_rings_keep_their_semantics_in_both_themes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        let (window, view, mut fixture, at) = open(cx);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            for (width, height) in [(1100., 720.), (720., 600.)] {
+                cx.simulate_window_resize(window, size(px(width), px(height)));
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    let [cpu, gpu, ram] = ["overview-CPU", "overview-GPU", "overview-RAM"]
+                        .map(|id| window.find(id).bounds());
+                    if width == 1100. {
+                        assert_eq!(cpu.origin.y, gpu.origin.y);
+                        assert_eq!(gpu.origin.y, ram.origin.y);
+                        assert!(cpu.right() <= gpu.left() && gpu.right() <= ram.left());
+                    } else {
+                        assert_eq!(cpu.origin.x, gpu.origin.x);
+                        assert_eq!(gpu.origin.x, ram.origin.x);
+                        assert!(cpu.bottom() <= gpu.top() && gpu.bottom() <= ram.top());
+                    }
+                })
+                .unwrap();
+                let pass = match mode {
+                    ThemeMode::Light => 0,
+                    ThemeMode::Dark => 2,
+                } + u64::from(width == 720.);
+                for (index, (value, band)) in [
+                    (Some(0), "정상"),
+                    (Some(59), "정상"),
+                    (Some(60), "주의"),
+                    (Some(84), "주의"),
+                    (Some(85), "높음"),
+                    (Some(100), "높음"),
+                    (None, "측정값 없음"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    fixture.set_next(FixtureStep::Rings(value));
+                    publish(
+                        cx,
+                        &view,
+                        &mut fixture,
+                        at + Duration::from_secs(pass * 7 + index as u64),
+                    );
+                    let text = value.map_or("—".into(), |v| format!("{v}%"));
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        for (id, resource) in [
+                            ("cpu-ring", "CPU"),
+                            ("gpu-ring", "GPU"),
+                            ("ram-ring", "RAM"),
+                        ] {
+                            let measured = window.find(id);
+                            assert_eq!(
+                                measured.label(),
+                                Some(format!("{resource} {text} · {band}").as_str())
+                            );
+                            assert!(measured.bounds().size.width > px(0.));
+                        }
+                    })
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn core_strip_keeps_individual_portrait_meters_in_one_row(cx: &mut TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+
+        let (window, view, _, at) = open(cx);
+        let mut fixture = FixtureStream::new(FixtureKind::EighteenCores);
+        publish(cx, &view, &mut fixture, at);
+        for (mode, width, height) in [
+            (ThemeMode::Light, 1100., 1400.),
+            (ThemeMode::Light, 720., 1400.),
+            (ThemeMode::Light, 1800., 1400.),
+            (ThemeMode::Light, 1100., 900.),
+            (ThemeMode::Light, 720., 600.),
+            (ThemeMode::Dark, 1100., 900.),
+            (ThemeMode::Dark, 720., 600.),
+        ] {
+            cx.update(|cx| Theme::change(mode, None, cx));
+            cx.simulate_window_resize(window, size(px(width), px(height)));
+            cx.update_window(window, |_, window, cx| {
+                for key in ["cmd-1", "cmd-2"] {
+                    window.press(key, cx);
+                    window.render_frame(cx);
+                    let first = window.find("core-meter-0").bounds();
+                    let mut right = first.left();
+                    for id in 0..18 {
+                        let meter = window.find(format!("core-meter-{id}")).bounds();
+                        assert_eq!(meter.top(), first.top(), "core {id} wrapped at {width}");
+                        assert!(meter.left() >= right && meter.right() <= px(width));
+                        assert!(meter.size.height > meter.size.width && meter.size.width > px(0.));
+                        right = meter.right();
+                    }
+                    assert_eq!(window.find("core-meter-0").label(), Some("P1 · 60%"));
+                    assert_eq!(window.find("core-meter-17").label(), Some("E6 · 22%"));
+                }
+            })
+            .unwrap();
+        }
+        for (second, step, expected) in [
+            (1, Some(100), "P1 · 100%"),
+            (2, None, "P1 · — · 측정할 수 없음"),
+        ] {
+            fixture.set_next(FixtureStep::Rings(step));
+            publish(cx, &view, &mut fixture, at + Duration::from_secs(second));
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find("core-meter-0").label(), Some(expected));
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn reset_clears_old_telemetry_and_retains_the_destination_selection_and_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("overview-CPU", cx);
+            window.click("app-row:/Fixture/Browser.app", cx);
+            assert_eq!(window.find("process-inspector").focused(), Some(true));
+        })
+        .unwrap();
+        cx.update(|cx| view.update(cx, |view, cx| view.clear_snapshot(cx)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("view-title").label(), Some("CPU"));
+            assert!(window.try_find("sample-status").is_some());
+            assert!(window.try_find("app-row:/Fixture/Browser.app").is_none());
+        })
+        .unwrap();
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("sample-status").is_none());
+            assert_eq!(window.find("process-inspector").label(), Some("Browser"));
+            assert_eq!(window.find("process-inspector").focused(), Some(true));
+            window.press("escape", cx);
+            assert_eq!(
+                window.find("app-row:/Fixture/Browser.app").focused(),
+                Some(true)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_visits_all_destinations_and_preserves_the_sample(cx: &mut TestAppContext) {
+        let (window, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("view-title").label(), Some("Dashboard"));
+            assert!(window.find("cpu-ring").label().unwrap().contains("40%"));
+            for (key, title) in [
+                ("cmd-2", "CPU"),
+                ("cmd-3", "GPU"),
+                ("cmd-4", "RAM"),
+                ("cmd-5", "Battery"),
+                ("cmd-6", "Network"),
+                ("cmd-7", "Storage"),
+                ("cmd-1", "Dashboard"),
+            ] {
+                window.press(key, cx);
+                assert_eq!(window.find("view-title").label(), Some(title));
+            }
+            assert!(window.find("cpu-ring").label().unwrap().contains("40%"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn keyboard_inspects_app_keeps_selection_on_publication_and_returns_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-2", cx);
+            window.press("cmd-f", cx);
+            window.input("102", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        // InputEvent::PressEnter is delivered after the input dispatch update.
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+            assert_eq!(window.find("process-inspector").focused(), Some(true));
+            assert!(
+                window
+                    .find("process-inspector")
+                    .label()
+                    .unwrap()
+                    .contains("Browser")
+            );
+            assert_eq!(
+                window.find("process-102-1").label(),
+                Some("Renderer Helper · PID 102")
+            );
+        })
+        .unwrap();
+        fixture.set_next(FixtureStep::RankCrossover);
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("process-inspector").focused(), Some(true));
+            window.press("escape", cx);
+            assert_eq!(window.find("process-inspector").focused(), Some(false));
+            assert_eq!(
+                window.find("app-row:/Fixture/Browser.app").focused(),
+                Some(true)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn wide_dashboard_shows_the_entire_power_diagram_without_scrolling(cx: &mut TestAppContext) {
+        let (window, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let power = window.find("overview-power").bounds();
+            assert!(
+                power.size.height >= px(120.),
+                "flow must contain the visible diagram"
+            );
+            assert!(
+                power.origin.y + power.size.height <= window.viewport_size().height,
+                "power flows beyond the viewport: {power:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn search_shortcut_cannot_steal_navigation_while_waiting_for_a_sample(cx: &mut TestAppContext) {
+        let (window, _, _, _) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-2", cx);
+            assert_eq!(window.find("view-title").label(), Some("CPU"));
+            assert!(window.find("sample-status").visible());
+            window.press("cmd-f", cx);
+            window.press("cmd-3", cx);
+            assert_eq!(window.find("view-title").label(), Some("GPU"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn search_stays_local_to_its_resource_and_sensor_switch_emits_only_on_change(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let _subscription =
+            cx.update(|cx| cx.subscribe(&view, move |_, event, _| sink.borrow_mut().push(*event)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-2", cx);
+            window.press("cmd-f", cx);
+            window.input("102", cx);
+            assert!(window.try_find("app-row:/Fixture/Editor.app").is_none());
+            window.press("cmd-3", cx);
+            assert!(window.find("app-row:/Fixture/Editor.app").visible());
+            window.press("cmd-2", cx);
+            assert!(window.try_find("app-row:/Fixture/Editor.app").is_none());
+            assert!(window.find("advanced-sensors").visible());
+            window.click("advanced-sensors", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.report_activity(Activity::Inactive, cx);
+                view.report_activity(Activity::Inactive, cx);
+                view.report_activity(Activity::Foreground, cx);
+            })
+        });
+        assert_eq!(
+            &*events.borrow(),
+            &[
+                DashboardEvent::AdvancedSensors(true),
+                DashboardEvent::ActivityChanged(Activity::Inactive),
+                DashboardEvent::ActivityChanged(Activity::Foreground),
+            ]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn denied_then_reused_process_keeps_its_old_identity_visible(cx: &mut TestAppContext) {
+        let (window, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("overview-CPU", cx);
+            window.click("app-row:/Fixture/Browser.app", cx);
+            window.click("process-102-1", cx);
+            assert!(
+                window
+                    .find("selected-process")
+                    .label()
+                    .unwrap()
+                    .contains("4%")
+            );
+        })
+        .unwrap();
+        fixture.set_next(FixtureStep::DeniedHelper);
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find("selected-process")
+                    .label()
+                    .unwrap()
+                    .contains("측정 권한 없음")
+            );
+            assert!(
+                window
+                    .find("app-row:/Fixture/Browser.app")
+                    .label()
+                    .unwrap()
+                    .contains("20%")
+            );
+        })
+        .unwrap();
+        fixture.set_next(FixtureStep::ExitAndReuse);
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(2));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("selected-process").label(),
+                Some("PID 102 · 종료됨")
+            );
+            assert!(window.find("selected-process").visible());
+            assert!(window.try_find("process-102-1").is_none());
+            // New identities append below the stable visible rows; reveal the
+            // end of the owning page and then its bounded process list.
+            let slide = ScrollDelta::Pixels(point(px(0.), px(-1000.)));
+            window.scroll("view-title", slide, cx);
+            window.scroll("process-101-1", slide, cx);
+            assert!(window.find("process-102-2").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn all_three_rings_expose_the_measured_text_and_band(cx: &mut TestAppContext) {
+        let (window, view, mut fixture, at) = open(cx);
+        for (t, (value, band)) in [
+            (Some(0), "정상"),
+            (Some(59), "정상"),
+            (Some(60), "주의"),
+            (Some(84), "주의"),
+            (Some(85), "높음"),
+            (Some(100), "높음"),
+            (None, "측정값 없음"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fixture.set_next(FixtureStep::Rings(value));
+            publish(cx, &view, &mut fixture, at + Duration::from_secs(t as u64));
+            let text = value.map_or("—".into(), |value| format!("{value}%"));
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                for (id, name) in [
+                    ("cpu-ring", "CPU"),
+                    ("gpu-ring", "GPU"),
+                    ("ram-ring", "RAM"),
+                ] {
+                    assert_eq!(
+                        window.find(id).label(),
+                        Some(format!("{name} {text} · {band}").as_str())
+                    );
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn power_flow_distinguishes_independent_consumption_missing_and_real_zero(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        let label = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("power-flow").label().unwrap().to_owned()
+            })
+            .unwrap()
+        };
+        let charging = label(cx);
+        assert!(
+            charging.contains("29 W") && charging.contains("52 W") && charging.contains("17 W")
+        );
+        assert!(charging.contains("어댑터 → 배터리"));
+        fixture.set_next(FixtureStep::MissingConsumption);
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        let missing = label(cx);
+        assert!(
+            missing.contains("Mac 소비 —")
+                && !missing.contains("35 W")
+                && !missing.contains("100 W")
+        );
+        let stamp = Stamp {
+            at: at + Duration::from_secs(2),
+            epoch: 1,
+        };
+        let zero_frame = fixture.sample(stamp).unwrap();
+        let mut zero_power = zero_frame.power().unwrap().raw().clone();
+        zero_power.consumption.value = mactivity::metrics::Observation::Measured(0.);
+        let mut stream = crate::dashboard_model::DashboardStream::default();
+        let result = Arc::new(
+            stream
+                .present(crate::dashboard_model::ProducerFrame::new(stamp).with_power(zero_power)),
+        );
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+        assert!(label(cx).contains("Mac 소비 0 W"));
+        let result = Arc::new(
+            stream.present(crate::dashboard_model::ProducerFrame::new(Stamp {
+                at: at + Duration::from_secs(3),
+                epoch: 2,
+            })),
+        );
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+        assert!(label(cx).contains("전원 상태 확인 중"));
+    }
+
+    #[gpui_kit::test]
+    fn navigation_overview_cards_open_the_corresponding_resource_and_preserve_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view, mut fixture, at) = open(cx);
+        cx.simulate_window_resize(window, size(px(1100.), px(900.)));
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for resource in ["CPU", "GPU", "RAM"] {
+                let card = format!("overview-{resource}");
+                window.click(card.clone(), cx);
+                assert_eq!(window.find("view-title").label(), Some(resource));
+                window.click("app-row:/Fixture/Browser.app", cx);
+                assert_eq!(window.find("process-inspector").focused(), Some(true));
+                window.press("cmd-1", cx);
+                window.click(card, cx);
+                assert_eq!(window.find("process-inspector").label(), Some("Browser"));
+                let process = window.within("process-inspector").find("process-101-1");
+                assert_eq!(
+                    process.label().filter(|_| process.visible()),
+                    Some("fixture-process-101 · PID 101")
+                );
+                window.press("cmd-1", cx);
+            }
+        })
+        .unwrap();
+    }
+
+    fn fixture_reading<T, S>(
+        scope: S,
+        stamp: Stamp,
+        measurement: (Unit, Observation<T>),
+    ) -> Reading<T, S> {
+        Reading {
+            source: "fixture:detail".into(),
+            method: Method::Observed,
+            unit: measurement.0,
+            scope,
+            window: Window::Point(stamp),
+            value: measurement.1,
+        }
+    }
+
+    fn fixture_usage<S: Clone>(scope: S, stamp: Stamp, io: [Observation<f64>; 2]) -> Usage<S> {
+        Usage {
+            cpu: fixture_reading(
+                scope.clone(),
+                stamp,
+                (Unit::Percent, Observation::Measured(24.)),
+            ),
+            footprint: fixture_reading(
+                scope.clone(),
+                stamp,
+                (Unit::Bytes, Observation::Measured(1_000_000_000)),
+            ),
+            gpu: fixture_reading(
+                scope.clone(),
+                stamp,
+                (
+                    Unit::MillisecondsPerSecond,
+                    Observation::Missing(mactivity::apps::APP_GPU),
+                ),
+            ),
+            received: fixture_reading(
+                scope.clone(),
+                stamp,
+                (
+                    Unit::BytesPerSecond,
+                    Observation::Missing(mactivity::apps::APP_NETWORK),
+                ),
+            ),
+            sent: fixture_reading(
+                scope.clone(),
+                stamp,
+                (
+                    Unit::BytesPerSecond,
+                    Observation::Missing(mactivity::apps::APP_NETWORK),
+                ),
+            ),
+            read: fixture_reading(scope.clone(), stamp, (Unit::BytesPerSecond, io[0])),
+            written: fixture_reading(scope, stamp, (Unit::BytesPerSecond, io[1])),
+        }
+    }
+
+    fn fixture_app(identity: (&str, i32), stamp: Stamp, io: [Observation<f64>; 2]) -> AppGroup {
+        let (path, pid) = identity;
+        let owner = Owner::App(path.into());
+        let id = ProcessId {
+            pid,
+            start_unix_micros: 1,
+        };
+        AppGroup {
+            usage: fixture_usage(owner.clone(), stamp, io),
+            owner,
+            members: vec![ProcessRow {
+                id,
+                basename: format!("Detail process {pid}"),
+                path_error: None,
+                usage: fixture_usage(id, stamp, io),
+            }],
+        }
+    }
+
+    fn fixture_apps(stamp: Stamp, groups: Vec<AppGroup>) -> AppSnapshot {
+        AppSnapshot {
+            stamp,
+            logical_cpus: Ok(4),
+            groups,
+            skipped_denied: 0,
+            skipped_stale: 0,
+            skipped_unavailable: 0,
+        }
+    }
+
+    fn fixture_native(fixture: &mut FixtureStream, stamp: Stamp) -> NativeSample {
+        let base = fixture.sample(stamp).unwrap();
+        let Observation::Measured(native) = base.system() else {
+            panic!("cpu40 must provide native fixture data");
+        };
+        NativeSample {
+            system: native.system.clone(),
+            volumes: mactivity::system::select_volumes(&native.volumes.detail),
+            network: select_network(&[]),
+            transfers: Vec::new(),
+            started: stamp,
+            finished: stamp,
+            sensor_attempts: Vec::new(),
+            queries: Vec::new(),
+        }
+    }
+
+    fn fixture_transfer(
+        scope: TransferScope,
+        stamp: Stamp,
+        io: [Observation<f64>; 2],
+    ) -> TransferSample {
+        TransferSample {
+            incoming: fixture_reading(scope.clone(), stamp, (Unit::BytesPerSecond, io[0])),
+            outgoing: fixture_reading(scope, stamp, (Unit::BytesPerSecond, io[1])),
+            cumulative: [
+                Observation::Measured(20_000_000),
+                Observation::Measured(10_000_000),
+            ],
+        }
+    }
+
+    #[gpui_kit::test]
+    fn disk_compares_read_and_write_on_common_scales_and_preserves_owner_selection(
+        cx: &mut TestAppContext,
+    ) {
+        use Observation::{Measured, Missing as Unmeasured};
+        const A: &str = "storage-app:/Fixture/Browser.app";
+        const B: &str = "storage-app:/Fixture/Editor.app";
+        let (handle, view, mut fixture, at) = open(cx);
+        cx.simulate_window_resize(handle, size(px(1100.), px(900.)));
+        let mut stream = DashboardStream::default();
+        for (second, browser, editor) in [
+            (
+                0,
+                [Measured(4_000_000.), Measured(1_000_000.)],
+                [Measured(2_000_000.), Measured(3_000_000.)],
+            ),
+            (
+                1,
+                [Measured(2_000_000.), Measured(3_000_000.)],
+                [Measured(4_000_000.), Measured(1_000_000.)],
+            ),
+            (
+                2,
+                [Unmeasured(Missing::PermissionDenied), Measured(3_000_000.)],
+                [Measured(4_000_000.), Measured(1_000_000.)],
+            ),
+        ] {
+            let stamp = Stamp {
+                at: at + Duration::from_secs(second),
+                epoch: 1,
+            };
+            let mut native = fixture_native(&mut fixture, stamp);
+            native.transfers.push(fixture_transfer(
+                TransferScope::PhysicalDevice(7),
+                stamp,
+                [Measured(5_000_000.), Unmeasured(Missing::Unavailable)],
+            ));
+            let apps = fixture_apps(
+                stamp,
+                vec![
+                    fixture_app(("/Fixture/Browser.app", 101), stamp, browser),
+                    fixture_app(("/Fixture/Editor.app", 201), stamp, editor),
+                ],
+            );
+            let frame = ProducerFrame::new(stamp)
+                .with_system(Measured(native))
+                .with_apps(Ok(apps));
+            let result = Arc::new(stream.present(frame));
+            cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                if second == 0 {
+                    window.press("cmd-7", cx);
+                }
+                assert_eq!(window.find("physical-read-7").value(), Some("5.00 MB/s"));
+                if second == 0 {
+                    window.scroll(
+                        "view-title",
+                        ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+                        cx,
+                    );
+                }
+                let [a_read, a_write, b_read, b_write] =
+                    [(A, "read"), (A, "write"), (B, "read"), (B, "write")].map(
+                        |(owner, direction)| {
+                            window.within(owner).find(format!("logical-{direction}"))
+                        },
+                    );
+                assert_eq!(
+                    a_write.value(),
+                    Some(if second == 0 {
+                        "1.00 MB/s"
+                    } else {
+                        "3.00 MB/s"
+                    })
+                );
+                assert_eq!(
+                    b_write.value(),
+                    Some(if second == 0 {
+                        "3.00 MB/s"
+                    } else {
+                        "1.00 MB/s"
+                    })
+                );
+                let width =
+                    |bar: &gpui_kit::test::ElementSnapshot| f32::from(bar.bounds().size.width);
+                if second == 0 {
+                    assert_eq!(a_read.value(), Some("4.00 MB/s"));
+                    assert_eq!(b_read.value(), Some("2.00 MB/s"));
+                    assert!(
+                        width(&b_read) > 1. && (width(&a_read) - 2. * width(&b_read)).abs() <= 1.
+                    );
+                    assert!(
+                        width(&a_write) > 1.
+                            && (width(&b_write) - 3. * width(&a_write)).abs() <= 1.
+                    );
+                    window.click(A, cx);
+                } else {
+                    assert_eq!(b_read.value(), Some("4.00 MB/s"));
+                    if second == 1 {
+                        assert_eq!(a_read.value(), Some("2.00 MB/s"));
+                        assert!(
+                            width(&a_read) > 1.
+                                && (width(&b_read) - 2. * width(&a_read)).abs() <= 1.
+                        );
+                    } else {
+                        assert_eq!(a_read.value(), Some("— · 측정 권한 없음"));
+                    }
+                    assert!(
+                        width(&b_write) > 1.
+                            && (width(&a_write) - 3. * width(&b_write)).abs() <= 1.
+                    );
+                }
+                assert_eq!(window.find(A).selected(), Some(true));
+                assert_eq!(
+                    window.find("storage-process-inspector").label(),
+                    Some("Browser")
+                );
+                let inspector = window.within("storage-process-inspector");
+                let browser_process = inspector.find("storage-process-101-1");
+                assert_eq!(
+                    browser_process.label(),
+                    Some("Detail process 101 · PID 101")
+                );
+                let processes = inspector.find_all_by_role(gpui_kit::Role::ListItem);
+                let identities: Vec<_> = processes.iter().map(|process| process.path()).collect();
+                assert_eq!(
+                    identities,
+                    [browser_process.path()],
+                    "the Browser Inspector must not show the Editor process"
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn layouts_keep_search_and_inspector_reachable_with_long_owner_names(cx: &mut TestAppContext) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        const NAME: &str =
+            "BrowserWithAVeryLongNameWhichMustNotCrowdOutTheMeasuredCPUNumberEvenAtMinimumWidth";
+        let path = format!("/Fixture/{NAME}.app");
+        let row = format!("app-row:{path}");
+        let (handle, view, _, at) = open(cx);
+        let stamp = Stamp { at, epoch: 1 };
+        let groups = vec![fixture_app(
+            (&path, 101),
+            stamp,
+            [Observation::Measured(0.); 2],
+        )];
+        let result = Arc::new(
+            DashboardStream::default()
+                .present(ProducerFrame::new(stamp).with_apps(Ok(fixture_apps(stamp, groups)))),
+        );
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            cx.update(|cx| Theme::change(theme, None, cx));
+            for (width, height) in [(1100., 900.), (720., 600.)] {
+                cx.simulate_window_resize(handle, size(px(width), px(height)));
+                cx.update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.press("cmd-2", cx);
+                    window.press("cmd-f", cx);
+                    let search = window.find("app-search");
+                    assert_eq!(search.focused(), Some(true));
+                    let inspector = window.find("process-inspector");
+                    if width == 1100. {
+                        assert!(search.bounds().right() <= inspector.bounds().left());
+                    } else {
+                        assert!(
+                            window.find(row.clone()).bounds().bottom() <= inspector.bounds().top()
+                        );
+                    }
+                    let app = window.within(row.clone());
+                    let name = app.find("app-name");
+                    let metric = app.find("app-metric");
+                    assert_eq!(name.label(), Some(NAME));
+                    assert_eq!(metric.label(), Some("24%"));
+                    assert!(metric.visible() && name.bounds().right() <= metric.bounds().left());
+                    assert!(metric.bounds().right() <= px(width));
+                    window.click(row.clone(), cx);
+                    assert_eq!(window.find("process-inspector").focused(), Some(true));
+                    window.press("escape", cx);
+                    assert_eq!(window.find(row.clone()).focused(), Some(true));
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn details_battery_separates_input_consumption_and_flow_through_transitions(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, view, _, at) = open(cx);
+        let mut fixture = FixtureStream::new(FixtureKind::PowerTransitions);
+        for (second, expected) in [
+            (0, ["52.0 W", "29.0 W", "17.0 W"]),
+            (1, ["— · 측정할 수 없음", "12.0 W", "-12.0 W"]),
+            (
+                2,
+                [
+                    "— · 측정할 수 없음",
+                    "— · 지원하지 않는 측정",
+                    "— · 측정할 수 없음",
+                ],
+            ),
+        ] {
+            publish(cx, &view, &mut fixture, at + Duration::from_secs(second));
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("cmd-5", cx);
+                for ((channel, source), reading) in [
+                    ("battery-dc-input", "fixture:dc-input"),
+                    ("battery-consumption", "fixture:whole-mac"),
+                    ("battery-flow", "fixture:battery-terminal"),
+                ]
+                .into_iter()
+                .zip(expected)
+                {
+                    let target = window.find(channel);
+                    assert_eq!(target.label(), Some(source));
+                    assert_eq!(target.value(), Some(reading));
+                }
+                if second == 1 {
+                    assert!(
+                        window
+                            .find("power-flow")
+                            .label()
+                            .unwrap()
+                            .contains("배터리 → Mac")
+                    );
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn details_network_keeps_zero_and_denied_distinct_without_adding_vpn_rates(
+        cx: &mut TestAppContext,
+    ) {
+        use Observation::Measured;
+        let (handle, view, mut fixture, at) = open(cx);
+        let stamp = Stamp { at, epoch: 1 };
+        let mut native = fixture_native(&mut fixture, stamp);
+        native.network = select_network(&[
+            Interface {
+                id: "fixture-en0".into(),
+                kind: InterfaceKind::Physical,
+                active: true,
+                default_route: false,
+                underlying: None,
+            },
+            Interface {
+                id: "fixture-utun0".into(),
+                kind: InterfaceKind::Tunnel,
+                active: true,
+                default_route: true,
+                underlying: Some("fixture-en0".into()),
+            },
+        ]);
+        for (name, rates) in [
+            (
+                "fixture-en0",
+                [
+                    Measured(0.),
+                    Observation::Missing(Missing::PermissionDenied),
+                ],
+            ),
+            (
+                "fixture-utun0",
+                [Measured(9_000_000.), Measured(7_000_000.)],
+            ),
+        ] {
+            native.transfers.push(fixture_transfer(
+                TransferScope::Interface(name.into()),
+                stamp,
+                rates,
+            ));
+        }
+        let result = Arc::new(
+            DashboardStream::default()
+                .present(ProducerFrame::new(stamp).with_system(Measured(native))),
+        );
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-6", cx);
+            assert_eq!(
+                window.find("network-default-interface").value(),
+                Some("fixture-en0")
+            );
+            for (scope, receive, send) in [
+                ("transfer-fixture-en0", "0.00 MB/s", "— · 측정 권한 없음"),
+                ("transfer-fixture-utun0", "9.00 MB/s", "7.00 MB/s"),
+            ] {
+                let interface = window.within(scope);
+                for (id, expected) in [("network-receive", receive), ("network-send", send)] {
+                    let rate = interface.find(id);
+                    assert_eq!(rate.label(), Some("fixture:detail"));
+                    assert_eq!(rate.value(), Some(expected));
+                }
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn details_storage_shared_volumes_and_physical_io_retain_independent_values(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, view, mut fixture, at) = open(cx);
+        let stamp = Stamp { at, epoch: 1 };
+        let mut native = fixture_native(&mut fixture, stamp);
+        native.transfers.push(fixture_transfer(
+            TransferScope::PhysicalDevice(7),
+            stamp,
+            [
+                Observation::Measured(5_000_000.),
+                Observation::Missing(Missing::Unsupported),
+            ],
+        ));
+        let frame = ProducerFrame::new(stamp).with_system(Observation::Measured(native));
+        let result = Arc::new(DashboardStream::default().present(frame));
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-7", cx);
+            let capacities = window.find_all("storage-volume-capacity");
+            assert_eq!(capacities.len(), 2, "one capacity row per mounted volume");
+            for id in ["storage-volume-1", "storage-volume-2"] {
+                assert_eq!(
+                    window.within(id).find("storage-volume-capacity").value(),
+                    Some("600.0 / 1000.0 GB 남음")
+                );
+            }
+            for (id, value) in [
+                ("physical-read-7", "5.00 MB/s"),
+                ("physical-write-7", "— · 지원하지 않는 측정"),
+            ] {
+                let reading = window.find(id);
+                assert_eq!(reading.label(), Some("fixture:detail"));
+                assert_eq!(reading.value(), Some(value));
+            }
+        })
+        .unwrap();
+    }
+}

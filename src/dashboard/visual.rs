@@ -1,0 +1,599 @@
+use crate::dashboard_model::{
+    ActivityPresentation, DashboardSample, Resource, RingBand, Timeline, TrendKey, current_value,
+    missing_text,
+};
+use gpui_kit::component::{ActiveTheme, Colorize, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use mactivity::{
+    metrics::{Method, Missing, Observation, Reading, Stamp, Window as ReadingWindow},
+    system::{
+        NativeSample, TransferSample, TransferScope, decimal_gigabytes,
+        decimal_megabytes_per_second,
+    },
+};
+use std::f32::consts::TAU;
+
+pub(super) const RAIL_WIDTH: Rems = Rems(10.);
+pub(super) const COLLECTION_HEIGHT: Rems = Rems(20.);
+const TRANSFER_TRACE_HEIGHT: Rems = Rems(3.);
+const STACK_WIDTH: f32 = 54.;
+const INSPECTOR_STACK_WIDTH: f32 = 43.;
+const RING_DIAMETER: Rems = Rems(7.);
+const RING_STROKE: Pixels = px(5.);
+const TRACE_STROKE: Pixels = px(1.5);
+const TRACE_DOT: Pixels = px(3.);
+const ARC_RESOLUTION: f32 = 96.;
+
+#[derive(Clone, Copy)]
+pub(super) struct Metrics {
+    pub compact: bool,
+    pub super_core: Hsla,
+    pub background: Hsla,
+    pub text: Hsla,
+    pub muted: Hsla,
+    pub rail: Hsla,
+    pub rail_text: Hsla,
+    pub surface: Hsla,
+    pub border: Hsla,
+    pub track: Hsla,
+    pub grid: Hsla,
+    pub focus: Hsla,
+    pub radius: Pixels,
+    pub normal: Hsla,
+    pub caution: Hsla,
+    pub high: Hsla,
+    traces: [Hsla; 3],
+}
+
+impl Metrics {
+    pub fn new(window: &Window, cx: &App) -> Self {
+        let t = cx.theme();
+        let dark = t.is_dark();
+        let accent = t.chart_bullish.mix_oklab(t.cyan, 0.78);
+        let paper = t
+            .background
+            .mix_oklab(t.blue, if dark { 0.90 } else { 0.99 });
+        Self {
+            compact: window.viewport_size().height < window.rem_size() * 51.,
+            super_core: t.blue.mix_oklab(t.magenta, 0.56),
+            background: paper,
+            text: t.foreground,
+            muted: t.muted_foreground,
+            rail: t.sidebar.mix_oklab(accent, if dark { 0.88 } else { 0.95 }),
+            rail_text: t.sidebar_foreground,
+            surface: t.muted.mix_oklab(accent, 0.94),
+            border: t
+                .border
+                .mix_oklab(t.foreground, if dark { 0.90 } else { 0.95 }),
+            track: t.muted,
+            grid: t.chart_grid,
+            focus: t.ring,
+            radius: t.radius,
+            normal: t.green.mix_oklab(accent, 0.58),
+            caution: if dark {
+                t.yellow
+            } else {
+                t.yellow.darken(0.28)
+            },
+            high: t.red,
+            traces: [accent, t.blue, t.chart_bearish],
+        }
+    }
+
+    pub fn stacked(self, window: &Window) -> bool {
+        window.viewport_size().width < window.rem_size() * STACK_WIDTH
+    }
+
+    pub fn inspector_stacked(self, window: &Window) -> bool {
+        window.viewport_size().width < window.rem_size() * INSPECTOR_STACK_WIDTH
+    }
+
+    pub fn trace(self, r: Resource) -> Hsla {
+        match r {
+            Resource::Cpu => self.traces[0],
+            Resource::Gpu => self.traces[1],
+            Resource::Ram => self.traces[2],
+        }
+    }
+
+    pub fn band(self, b: RingBand) -> Hsla {
+        match b {
+            RingBand::Normal => self.normal,
+            RingBand::Caution => self.caution,
+            RingBand::High => self.high,
+            RingBand::Unavailable => self.border,
+        }
+    }
+}
+
+pub(super) fn title(text: &'static str) -> impl IntoElement {
+    div()
+        .id("view-title")
+        .role(Role::Heading)
+        .aria_label(text)
+        .test_support()
+        .text_3xl()
+        .line_height(relative(1.1))
+        .font_weight(FontWeight::BOLD)
+        .child(text)
+}
+
+pub(super) fn heading(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_base()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+pub(super) fn hint(m: Metrics, text: impl Into<SharedString>) -> Div {
+    div()
+        .text_xs()
+        .line_height(relative(1.2))
+        .text_color(m.muted)
+        .child(text.into())
+}
+
+pub(super) fn number(text: impl Into<SharedString>) -> Div {
+    div()
+        .font_family("Menlo")
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+pub(super) fn section(m: Metrics, text: &'static str) -> Div {
+    v_flex()
+        .gap_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(m.border)
+        .child(heading(text))
+}
+
+pub(super) fn fact(
+    m: Metrics,
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+) -> Div {
+    fact_with_value(m, label, number(value).text_sm())
+}
+
+pub(super) fn fact_with_value(
+    m: Metrics,
+    label: impl Into<SharedString>,
+    value: impl IntoElement,
+) -> Div {
+    h_flex()
+        .min_w_0()
+        .flex_wrap()
+        .justify_between()
+        .gap_x_3()
+        .gap_y_1()
+        .py_1()
+        .border_b_1()
+        .border_color(m.border)
+        .child(div().text_sm().child(label.into()))
+        .child(value)
+}
+
+pub(super) fn compact_fact(
+    m: Metrics,
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+) -> Div {
+    h_flex()
+        .min_w_0()
+        .flex_wrap()
+        .justify_between()
+        .gap_x_1()
+        .child(hint(m, label))
+        .child(number(value).text_xs().line_height(relative(1.2)))
+}
+
+pub(super) fn scalar(value: Observation<f64>) -> Option<f64> {
+    match value {
+        Observation::Measured(v) | Observation::Partial { subtotal: v, .. } if v.is_finite() => {
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn with_reason<T>(value: Observation<T>, text: String) -> String {
+    match value {
+        Observation::Measured(_) => text,
+        Observation::Partial { reason, .. } => {
+            format!("{text} · 일부 측정: {}", missing_text(reason))
+        }
+        Observation::Missing(reason) => format!("— · {}", missing_text(reason)),
+    }
+}
+
+pub(super) fn quantity(value: Observation<f64>, digits: usize, unit: &str) -> String {
+    let text = scalar(value).map_or_else(|| "—".into(), |v| format!("{v:.digits$}{unit}"));
+    with_reason(value, text)
+}
+
+pub(super) fn missing(reason: Missing) -> String {
+    format!("— · {}", missing_text(reason))
+}
+
+pub(super) fn system(sample: Option<&DashboardSample>) -> Observation<&NativeSample> {
+    sample.map_or(
+        Observation::Missing(Missing::Pending),
+        DashboardSample::system,
+    )
+}
+
+pub(super) fn transfer_rate(bytes: Observation<f64>) -> String {
+    quantity(decimal_megabytes_per_second(bytes), 2, " MB/s")
+}
+
+pub(super) fn logical_io<S>(m: Metrics, activity: &ActivityPresentation<S>, stamp: Stamp) -> Div {
+    let usage = activity.usage();
+    h_flex().gap_x_3().gap_y_1().flex_wrap().children(
+        [("읽기", &usage.read), ("쓰기", &usage.written)].map(|(label, reading)| {
+            hint(
+                m,
+                format!(
+                    "논리 {label} {}",
+                    transfer_rate(current_value(reading, stamp))
+                ),
+            )
+        }),
+    )
+}
+
+pub(super) fn transfer(
+    m: Metrics,
+    scope: TransferScope,
+    data: Option<&TransferSample>,
+    sample: Option<&DashboardSample>,
+) -> impl IntoElement {
+    let (name, labels, ids) = match &scope {
+        TransferScope::Interface(id) => (
+            id.clone(),
+            ["수신", "송신"],
+            ["network-receive".into(), "network-send".into()],
+        ),
+        TransferScope::PhysicalDevice(id) => (
+            format!("물리 장치 {id}"),
+            ["읽기", "쓰기"],
+            [
+                format!("physical-read-{id}"),
+                format!("physical-write-{id}"),
+            ],
+        ),
+    };
+    let keys = [TrendKey::Incoming(scope.clone()), TrendKey::Outgoing(scope)];
+    v_flex()
+        .id(format!("transfer-{name}"))
+        .gap_2()
+        .py_2()
+        .border_b_1()
+        .border_color(m.border)
+        .child(heading(name))
+        .children(labels.into_iter().zip(ids).zip(keys).enumerate().map(
+            |(i, ((label, id), key))| {
+                let rate = data.map(|t| if i == 0 { &t.incoming } else { &t.outgoing });
+                let current = transfer_rate(match (rate, sample) {
+                    (Some(reading), Some(s)) => current_value(reading, s.stamp()),
+                    _ => Observation::Missing(Missing::Unavailable),
+                });
+                let total = data.map_or(Observation::Missing(Missing::Unavailable), |t| {
+                    t.cumulative[i]
+                });
+                let current_fact = fact(m, label, current.clone());
+                let current_fact = match rate {
+                    Some(reading) => current_fact
+                        .id(id)
+                        .role(Role::Label)
+                        .aria_label(reading.source.to_string())
+                        .aria_value(current)
+                        .test_support()
+                        .into_any_element(),
+                    None => current_fact.into_any_element(),
+                };
+                v_flex()
+                    .id(label)
+                    .gap_1()
+                    .child(current_fact)
+                    .child(hint(
+                        m,
+                        format!("누적 {}", quantity(decimal_gigabytes(total), 3, " GB")),
+                    ))
+                    .children(sample.map(|s| {
+                        trace(
+                            m,
+                            s.timeline(&key),
+                            m.trace(Resource::Cpu),
+                            TRANSFER_TRACE_HEIGHT,
+                            TraceUnit::MegabytesPerSecond,
+                        )
+                    }))
+                    .children(
+                        rate.zip(sample)
+                            .map(|(reading, s)| hint(m, reading_provenance(reading, s.stamp()))),
+                    )
+            },
+        ))
+}
+
+pub(super) fn horizontal_bar(m: Metrics, value: Observation<f64>, color: Hsla) -> Div {
+    div()
+        .h_1()
+        .w_full()
+        .rounded_full()
+        .bg(m.track)
+        .overflow_hidden()
+        .children(scalar(value).map(|v| {
+            div()
+                .w(relative(v.clamp(0., 100.) as f32 / 100.))
+                .h_full()
+                .bg(color)
+        }))
+}
+
+pub(super) fn ring(
+    id: &'static str,
+    m: Metrics,
+    name: &'static str,
+    text: String,
+    value: Observation<f64>,
+    band: RingBand,
+) -> impl IntoElement {
+    let status = match band {
+        RingBand::Normal => "정상",
+        RingBand::Caution => "주의",
+        RingBand::High => "높음",
+        RingBand::Unavailable => "측정값 없음",
+    };
+    let label = format!("{name} {text} · {status}");
+    let color = m.band(band);
+    let fraction = scalar(value).unwrap_or(0.).clamp(0., 100.) as f32 / 100.;
+    div()
+        .id(id)
+        .role(Role::Group)
+        .aria_label(label)
+        .test_support()
+        .relative()
+        .size(if m.compact { rems(6.25) } else { RING_DIAMETER })
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let center = bounds.center();
+                    let radius = bounds.size.width / 2. - RING_STROKE;
+                    let paint = |fraction: f32, color, window: &mut Window| {
+                        let mut path = PathBuilder::stroke(RING_STROKE);
+                        if let PathStyle::Stroke(ref mut style) = path.style {
+                            style.line_cap = LineCap::Round;
+                            style.line_join = LineJoin::Round;
+                        }
+                        let steps = (ARC_RESOLUTION * fraction).ceil() as usize;
+                        for i in 0..=steps {
+                            let clock = TAU * fraction * i as f32 / steps as f32;
+                            let p = center + point(radius * clock.sin(), radius * -clock.cos());
+                            if i == 0 {
+                                path.move_to(p);
+                            } else {
+                                path.line_to(p);
+                            }
+                        }
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, color);
+                        }
+                    };
+                    paint(1., m.border, window);
+                    if fraction > 0. {
+                        paint(fraction, color, window);
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(
+            h_flex()
+                .items_baseline()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(if m.compact { rems(1.875) } else { rems(2.125) })
+                        .line_height(relative(1.1))
+                        .font_weight(FontWeight::BOLD)
+                        .child(text.trim_end_matches('%').to_owned()),
+                )
+                .when(text.ends_with('%'), |d| {
+                    d.child(hint(m, "%").text_sm().font_weight(FontWeight::SEMIBOLD))
+                }),
+        )
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TraceUnit {
+    Percent,
+    Watts,
+    MegabytesPerSecond,
+    MillisecondsPerSecond,
+}
+
+pub(super) fn trace(
+    m: Metrics,
+    timeline: Timeline,
+    color: Hsla,
+    height: Rems,
+    unit: TraceUnit,
+) -> impl IntoElement {
+    let (factor, suffix) = match unit {
+        TraceUnit::Percent => (1., "%"),
+        TraceUnit::Watts => (1., "W"),
+        TraceUnit::MegabytesPerSecond => (1e-6, "MB/s"),
+        TraceUnit::MillisecondsPerSecond => (1., "ms/s"),
+    };
+    let span = timeline.span().as_secs();
+    let last_window = timeline
+        .points()
+        .iter()
+        .rev()
+        .find(|p| scalar(p.value()).is_some())
+        .map(|p| p.window());
+    let points: Vec<_> = timeline
+        .points()
+        .iter()
+        .map(|p| {
+            (
+                p.x() as f32,
+                scalar(p.value()).map(|v| (v * factor) as f32),
+                p.connects(),
+            )
+        })
+        .collect();
+    let percent = timeline.percent_range().is_some();
+    let extent = if percent {
+        (0., 100.)
+    } else {
+        let min_span: f32 = if matches!(unit, TraceUnit::MegabytesPerSecond) {
+            0.01
+        } else {
+            1.
+        };
+        points
+            .iter()
+            .filter_map(|&(_, v, _)| v)
+            .fold((0_f32, min_span), |(lo, hi), v| (lo.min(v), hi.max(v)))
+    };
+    let has_samples = points.iter().any(|p| p.1.is_some());
+    let axis = if percent {
+        "0–100%".into()
+    } else if has_samples {
+        let digits = if matches!(unit, TraceUnit::MegabytesPerSecond) {
+            2
+        } else {
+            1
+        };
+        format!("{:.digits$}–{:.digits$} {suffix}", extent.0, extent.1)
+    } else {
+        "표본 없음".into()
+    };
+    let range = extent.1 - extent.0;
+    let observations = points.iter().filter(|p| p.1.is_some()).count();
+    let alternative = match last_window {
+        Some(ReadingWindow::Interval(last)) => format!(
+            "최근 {span}초 추세 · {observations}개 측정점 · 범위 {axis} · 마지막 구간 {:.2}초",
+            last.elapsed().as_secs_f64(),
+        ),
+        Some(ReadingWindow::Point(_)) => {
+            format!("최근 {span}초 추세 · {observations}개 측정점 · 범위 {axis}")
+        }
+        None => format!("최근 {span}초 추세 · 측정값 없음"),
+    };
+    v_flex()
+        .gap_1()
+        .min_w_0()
+        .id("trace")
+        .role(Role::Group)
+        .aria_label(alternative)
+        .test_support()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let inset = TRACE_DOT / 2.;
+                    let at = |x: f32, y: f32| {
+                        bounds.origin
+                            + point(
+                                inset + (bounds.size.width - TRACE_DOT) * x,
+                                inset + (bounds.size.height - TRACE_DOT) * (1. - y),
+                            )
+                    };
+                    let mut grid = PathBuilder::stroke(px(1.));
+                    for h in [0., 0.5, 1.] {
+                        grid.move_to(at(0., h));
+                        grid.line_to(at(1., h));
+                    }
+                    if let Ok(path) = grid.build() {
+                        window.paint_path(path, m.grid);
+                    }
+                    let mut path = PathBuilder::stroke(TRACE_STROKE);
+                    let mut previous = None;
+                    let mut has_segment = false;
+                    for (x, value, connects) in points {
+                        let Some(value) = value else {
+                            previous = None;
+                            continue;
+                        };
+                        let p = at(x, ((value - extent.0) / range).clamp(0., 1.));
+                        if let Some(last) = previous.filter(|_| connects) {
+                            path.move_to(last);
+                            path.line_to(p);
+                            has_segment = true;
+                        } else {
+                            window.paint_quad(fill(
+                                Bounds::new(p - point(inset, inset), size(TRACE_DOT, TRACE_DOT)),
+                                color,
+                            ));
+                        }
+                        previous = Some(p);
+                    }
+                    if has_segment && let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .w_full()
+            .h(height),
+        )
+        .child(
+            h_flex()
+                .justify_between()
+                .gap_1()
+                .child(hint(m, format!("{span}초 전")))
+                .child(hint(m, axis))
+                .child(hint(m, "현재")),
+        )
+}
+
+pub(super) fn window_text(window: ReadingWindow, published: Stamp) -> String {
+    let relative = |stamp: Stamp| {
+        if stamp.epoch == published.epoch {
+            published.at.checked_duration_since(stamp.at).map_or_else(
+                || "시각 불일치".into(),
+                |age| {
+                    if age.is_zero() {
+                        "발행 시점".into()
+                    } else {
+                        format!("−{:.3}초", age.as_secs_f64())
+                    }
+                },
+            )
+        } else {
+            format!("이전 측정 세대 {}", stamp.epoch)
+        }
+    };
+    match window {
+        ReadingWindow::Point(stamp) => relative(stamp),
+        ReadingWindow::Interval(interval) => format!(
+            "{} → {} ({:.3}초)",
+            relative(interval.start()),
+            relative(interval.end()),
+            interval.elapsed().as_secs_f64()
+        ),
+    }
+}
+
+pub(super) fn reading_provenance<T, S>(reading: &Reading<T, S>, published: Stamp) -> String {
+    let method = match reading.method {
+        Method::Observed => "관측",
+        Method::Derived => "계산",
+    };
+    format!(
+        "{method} · {} · {}",
+        reading.source,
+        window_text(reading.window, published)
+    )
+}

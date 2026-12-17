@@ -1,0 +1,12 @@
+[package]
+name = "mactivity"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+libc = "0.2"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["test-support"] }

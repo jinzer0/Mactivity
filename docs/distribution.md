@@ -1,0 +1,49 @@
+# macOS 앱 번들 준비
+
+로컬 조립, Developer ID 서명, Sparkle 업데이트 준비를 설명한다. 앱 번들을 만드는 것과 배포 파일을 게시하는 것은 별개다.
+
+## 로컬 확인용 번들
+
+조립 단계에서 arm64 릴리스 실행 파일과 다음 자산으로 `Mactivity.app`을 구성한다.
+
+| 번들 경로 | 조립 입력 |
+| --- | --- |
+| `Contents/MacOS/mactivity` | Cargo가 빌드한 `aarch64-apple-darwin` 릴리스 실행 파일 |
+| `Contents/Info.plist` | `packaging/macos/Info.plist`의 조립용 사본 |
+| `Contents/Resources/Mactivity.icns` | `packaging/macos/Mactivity.iconset`에서 변환한 아이콘 |
+
+`Info.plist`의 `CFBundleShortVersionString`에는 같은 빌드의 Cargo 패키지 버전을, `CFBundleVersion`에는 조립에 사용한 빌드 번호를 넣는다. 사본의 `@CARGO_PKG_VERSION@`과 `@BUILD_NUMBER@`를 둘 다 치환한 후 검증하고, 원본은 그대로 둔다. 생성된 ICNS만 번들에 넣으며 디버그 fixture나 저장소의 리소스 경로에 의존하지 않는다.
+
+기본값은 `local.mactivity.Mactivity` 식별자와 로컬 확인용 ad hoc 서명이다. `MACTIVITY_CODESIGN_IDENTITY`에 키체인의 Developer ID Application 서명 식별자를 제공하면 번들 및 내장 업데이트 구성요소를 같은 인증서로 안쪽부터 서명하고 Hardened Runtime과 타임스탬프를 적용한다. 공증과 게시까지 자동으로 수행하지는 않는다.
+
+## Sparkle 2 업데이트
+
+기본 조립과 `cargo run`에서는 Sparkle을 사용하지 않는다. Sparkle을 넣은 릴리스 번들만 Mactivity 메뉴에 **업데이트 확인…**을 표시한다. 자동 확인은 기본 켜짐이며 확인 간격은 24시간이다. 기본값으로 업데이트를 자동 설치하지 않는다.
+
+1. [Sparkle 공식 2.11.0 릴리스](https://github.com/sparkle-project/Sparkle/releases/tag/2.11.0)의 `Sparkle-2.11.0.tar.xz`를 준비한다. 조립기가 공식 SHA-256과 일치할 때만 압축을 푼다.
+2. [번들 템플릿](../packaging/macos/Info.plist)에 들어 있는 공개키와 짝이 되는 EdDSA 개인키를 배포 Mac의 키체인에 준비한다. 키가 맞는지 Sparkle 배포 도구의 `bin/generate_keys`가 출력하는 공개키와 대조한다. **개인키는 저장소·앱 번들·CI 로그에 넣지 않는다.**
+3. 기존 arm64 릴리스 빌드를 조립한다. 첫 공개판부터 `BUILD_NUMBER`는 이전에 배포한 값보다 커야 한다.
+
+   ```sh
+   SPARKLE_ARCHIVE=/path/to/Sparkle-2.11.0.tar.xz \
+   MACTIVITY_CODESIGN_IDENTITY='<Developer ID Application 서명 식별자>' \
+   BUILD_NUMBER='<이전보다 큰 정수>' \
+   sh packaging/macos/build-app.sh
+   ```
+
+   기본 앱캐스트는 `https://github.com/jinzer0/Mactivity/releases/latest/download/appcast.xml`이다. `MACTIVITY_SPARKLE_FEED_URL`과 `MACTIVITY_SPARKLE_PUBLIC_KEY`는 별도 검증용 HTTPS 피드와 키를 사용할 때만 지정한다. 주소만으로 업데이트가 제공되지는 않는다. 공개 전에는 피드를 게시하지 않는다.
+4. 서명한 번들을 공증하고 티켓을 붙인 뒤 최종 ZIP을 만든다. 최종 ZIP을 담은 디렉터리에 Sparkle의 `bin/generate_appcast`를 실행해 아카이브와 피드에 서명한다. 업데이트 ZIP의 URL은 `latest`가 아니라 해당 버전의 태그를 가리키도록 `--download-url-prefix "https://github.com/jinzer0/Mactivity/releases/download/<태그>/"`를 지정한다. 기존 피드를 갱신한다면 이전 항목의 태그별 URL을 보존한다. 생성한 `appcast.xml`을 GitHub에서 Latest로 표시할 공개 릴리스에 첨부한다. 서명한 XML이나 ZIP을 편집하면 다시 서명해야 한다.
+5. Sparkle이 들어간 이전 버전을 설치한 다른 Mac에서, 더 높은 빌드 번호의 서명·공증된 업데이트를 확인하고 설치해 본다. Sparkle이 없는 기존 `0.1.0` 설치본은 업데이트 기능을 받으려면 새 번들을 한 번 직접 설치해야 한다.
+
+피드와 업데이트 ZIP 모두 EdDSA 서명을 검증한다. 패키지 기반 업데이트와 서명 검증 실패 시 자동으로 풀리는 예외는 사용하지 않는다.
+
+## 외부 전달 전 점검
+
+외부 배포가 승인된 별도 작업에서만 진행한다. 현재 단계에서는 인증서를 사용하지 않고, Apple에 제출하거나 배포 파일을 만들지 않는다.
+
+1. 배포자가 관리할 고유하고 안정적인 번들 식별자, 사용자 표시 버전, 증가하는 빌드 번호를 확정한다. 릴리스 실행 파일·아이콘·메타데이터가 모두 최종 번들에 들어 있는지 확인한다.
+2. 승인된 팀의 `Developer ID Application`으로 최종 앱을 서명한다. 중첩 실행 코드가 있다면 먼저 각각 서명한다. Hardened Runtime과 보안 타임스탬프를 적용하고, 디버그용 `get-task-allow`가 활성화되어 있지 않은지 확인한다. 서명 후에는 번들 내용이나 메타데이터를 바꾸지 않는다.
+3. 서명된 산출물을 Apple 공증 서비스에 제출하고 `Accepted` 결과와 공증 로그를 확인한다. ZIP으로 제출했다면 ZIP 자체가 아니라 앱에 티켓을 붙이고(staple), 티켓을 검증한 앱으로 전달할 ZIP을 다시 만든다.
+4. 최종 전달본의 서명, 공증 티켓, Gatekeeper 판정을 확인한다. 깨끗한 대상 Mac에서 실제 다운로드·압축 해제·Finder 첫 실행을 검증한다. Gatekeeper나 격리 속성을 해제해서 얻은 실행은 합격으로 보지 않는다.
+
+Apple 공식 문서: [Notarizing macOS software before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution), [Customizing the notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).

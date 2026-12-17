@@ -1,0 +1,6 @@
+/target/
+.DS_Store
+
+.omo/
+.omo
+.omo/boulder.json

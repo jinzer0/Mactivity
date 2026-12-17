@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleExecutable</key>
+    <string>mactivity</string>
+    <key>CFBundleName</key>
+    <string>Mactivity</string>
+    <key>CFBundleDisplayName</key>
+    <string>Mactivity</string>
+    <key>CFBundleIdentifier</key>
+    <string>local.mactivity.Mactivity</string>
+    <key>CFBundleIconFile</key>
+    <string>Mactivity.icns</string>
+    <!-- Replace both version placeholders in the assembled copy before signing. -->
+    <key>CFBundleShortVersionString</key>
+    <string>@CARGO_PKG_VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@BUILD_NUMBER@</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/jinzer0/Mactivity/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>YB6B+EqDkUj6tn9KSTvf8sARefxMiAnLixB1TvADetA=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
+</dict>
+</plist>
