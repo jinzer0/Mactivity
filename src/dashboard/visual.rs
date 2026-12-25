@@ -1,6 +1,10 @@
+use super::{
+    DashboardView, core_motion::fraction, metric_motion::MetricMotion, resource_index,
+    resource_tab, tab_name,
+};
 use crate::dashboard_model::{
-    ActivityPresentation, DashboardSample, Resource, RingBand, Timeline, TrendKey, current_value,
-    missing_text,
+    ActivityPresentation, DashboardSample, Resource, RingBand, RingPresentation, Timeline,
+    TrendKey, current_value, missing_text,
 };
 use gpui_kit::component::{ActiveTheme, Colorize, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -43,7 +47,10 @@ pub(super) struct Metrics {
     pub normal: Hsla,
     pub caution: Hsla,
     pub high: Hsla,
+    pub(super) power_recovery: Option<f32>,
     traces: [Hsla; 3],
+    rings: [MetricMotion; 3],
+    hide_trace: bool,
 }
 
 impl Metrics {
@@ -77,8 +84,38 @@ impl Metrics {
                 t.yellow.darken(0.28)
             },
             high: t.red,
+            power_recovery: None,
             traces: [accent, t.blue, t.chart_bearish],
+            rings: [MetricMotion::default(); 3],
+            hide_trace: false,
         }
+    }
+
+    pub(super) fn without_trace(mut self, hidden: bool) -> Self {
+        self.hide_trace = hidden;
+        self
+    }
+
+    pub(super) fn with_motion(mut self, window: &Window, cx: &App, view: &DashboardView) -> Self {
+        if window.is_visible() {
+            let now = cx.background_executor().now();
+            self.power_recovery = view.power_recovery(now, cx);
+            self.rings = Resource::ALL.map(|r| view.ring_motion(r, now, cx));
+        }
+        self
+    }
+
+    pub(super) fn ring_motion(
+        self,
+        resource: Resource,
+        reading: Option<&RingPresentation>,
+    ) -> MetricMotion {
+        let Some(reading) = reading.filter(|r| r.band() != RingBand::Unavailable) else {
+            return MetricMotion::default();
+        };
+        let mut motion = self.rings[resource_index(resource)];
+        motion.arc = motion.arc.or_else(|| scalar(reading.value()).map(fraction));
+        motion
     }
 
     pub fn stacked(self, window: &Window) -> bool {
@@ -334,14 +371,39 @@ pub(super) fn horizontal_bar(m: Metrics, value: Observation<f64>, color: Hsla) -
         }))
 }
 
+fn request_visible_frame(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    if !cx.reduce_motion()
+        && window.is_visible()
+        && window.content_mask().bounds.intersects(&bounds)
+    {
+        window.request_animation_frame();
+    }
+}
+
+pub(super) fn recovered(value: Div, opacity: f32) -> Div {
+    value.when(opacity < 1., |d| {
+        d.opacity(opacity).relative().child(
+            canvas(request_visible_frame, |_, (), _, _| {})
+                .absolute()
+                .size_full(),
+        )
+    })
+}
+
 pub(super) fn ring(
-    id: &'static str,
     m: Metrics,
-    name: &'static str,
-    text: String,
-    value: Observation<f64>,
-    band: RingBand,
+    resource: Resource,
+    reading: Option<&RingPresentation>,
 ) -> impl IntoElement {
+    let name = tab_name(resource_tab(resource));
+    let id = match resource {
+        Resource::Cpu => "cpu-ring",
+        Resource::Gpu => "gpu-ring",
+        Resource::Ram => "ram-ring",
+    };
+    let text = reading.map_or_else(|| "—".into(), RingPresentation::text);
+    let band = reading.map_or(RingBand::Unavailable, RingPresentation::band);
+    let motion = m.ring_motion(resource, reading);
     let status = match band {
         RingBand::Normal => "정상",
         RingBand::Caution => "주의",
@@ -350,7 +412,6 @@ pub(super) fn ring(
     };
     let label = format!("{name} {text} · {status}");
     let color = m.band(band);
-    let fraction = scalar(value).unwrap_or(0.).clamp(0., 100.) as f32 / 100.;
     div()
         .id(id)
         .role(Role::Group)
@@ -364,7 +425,11 @@ pub(super) fn ring(
         .justify_center()
         .child(
             canvas(
-                |_, _, _| (),
+                move |bounds, window, cx| {
+                    if motion.moving {
+                        request_visible_frame(bounds, window, cx);
+                    }
+                },
                 move |bounds, (), window, _| {
                     let center = bounds.center();
                     let radius = bounds.size.width / 2. - RING_STROKE;
@@ -389,7 +454,7 @@ pub(super) fn ring(
                         }
                     };
                     paint(1., m.border, window);
-                    if fraction > 0. {
+                    if let Some(fraction) = motion.arc.filter(|&v| v > 0.) {
                         paint(fraction, color, window);
                     }
                 },
@@ -399,6 +464,7 @@ pub(super) fn ring(
         )
         .child(
             h_flex()
+                .opacity(motion.opacity)
                 .items_baseline()
                 .gap_0p5()
                 .child(
@@ -429,6 +495,9 @@ pub(super) fn trace(
     height: Rems,
     unit: TraceUnit,
 ) -> impl IntoElement {
+    if m.hide_trace {
+        return Empty.into_any_element();
+    }
     let (factor, suffix) = match unit {
         TraceUnit::Percent => (1., "%"),
         TraceUnit::Watts => (1., "W"),
@@ -503,46 +572,13 @@ pub(super) fn trace(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    let inset = TRACE_DOT / 2.;
-                    let at = |x: f32, y: f32| {
-                        bounds.origin
-                            + point(
-                                inset + (bounds.size.width - TRACE_DOT) * x,
-                                inset + (bounds.size.height - TRACE_DOT) * (1. - y),
-                            )
-                    };
-                    let mut grid = PathBuilder::stroke(px(1.));
-                    for h in [0., 0.5, 1.] {
-                        grid.move_to(at(0., h));
-                        grid.line_to(at(1., h));
-                    }
-                    if let Ok(path) = grid.build() {
-                        window.paint_path(path, m.grid);
-                    }
-                    let mut path = PathBuilder::stroke(TRACE_STROKE);
-                    let mut previous = None;
-                    let mut has_segment = false;
-                    for (x, value, connects) in points {
-                        let Some(value) = value else {
-                            previous = None;
-                            continue;
-                        };
-                        let p = at(x, ((value - extent.0) / range).clamp(0., 1.));
-                        if let Some(last) = previous.filter(|_| connects) {
-                            path.move_to(last);
-                            path.line_to(p);
-                            has_segment = true;
-                        } else {
-                            window.paint_quad(fill(
-                                Bounds::new(p - point(inset, inset), size(TRACE_DOT, TRACE_DOT)),
-                                color,
-                            ));
-                        }
-                        previous = Some(p);
-                    }
-                    if has_segment && let Ok(path) = path.build() {
-                        window.paint_path(path, color);
-                    }
+                    TracePlot::new(m, color, bounds).paint(
+                        points.into_iter().map(|(x, value, connects)| {
+                            (x, value.map(|v| (v - extent.0) / range), connects)
+                        }),
+                        None,
+                        window,
+                    );
                 },
             )
             .w_full()
@@ -556,6 +592,85 @@ pub(super) fn trace(
                 .child(hint(m, axis))
                 .child(hint(m, "현재")),
         )
+        .into_any_element()
+}
+
+pub(super) struct TracePlot {
+    metrics: Metrics,
+    color: Hsla,
+    bounds: Bounds<Pixels>,
+}
+
+impl TracePlot {
+    pub(super) fn new(metrics: Metrics, color: Hsla, bounds: Bounds<Pixels>) -> Self {
+        Self {
+            metrics,
+            color,
+            bounds,
+        }
+    }
+
+    pub(super) fn fraction(bounds: Bounds<Pixels>, x: Pixels) -> f64 {
+        let span = f32::from(bounds.size.width - TRACE_DOT).max(1.);
+        f64::from((f32::from(x - bounds.origin.x - TRACE_DOT / 2.) / span).clamp(0., 1.))
+    }
+
+    pub(super) fn paint(
+        &self,
+        points: impl IntoIterator<Item = (f32, Option<f32>, bool)>,
+        cursor: Option<f32>,
+        window: &mut Window,
+    ) {
+        let bounds = self.bounds;
+        let inset = TRACE_DOT / 2.;
+        let at = |x: f32, y: f32| {
+            bounds.origin
+                + point(
+                    inset + (bounds.size.width - TRACE_DOT) * x,
+                    inset + (bounds.size.height - TRACE_DOT) * (1. - y),
+                )
+        };
+        let mut grid = PathBuilder::stroke(px(1.));
+        for h in [0., 0.5, 1.] {
+            grid.move_to(at(0., h));
+            grid.line_to(at(1., h));
+        }
+        if let Ok(path) = grid.build() {
+            window.paint_path(path, self.metrics.grid);
+        }
+        let mut path = PathBuilder::stroke(TRACE_STROKE);
+        let mut previous = None;
+        let mut has_segment = false;
+        for (x, value, connects) in points {
+            let Some(value) = value else {
+                previous = None;
+                continue;
+            };
+            let p = at(x, value.clamp(0., 1.));
+            if let Some(last) = previous.filter(|_| connects) {
+                path.move_to(last);
+                path.line_to(p);
+                has_segment = true;
+            } else {
+                window.paint_quad(fill(
+                    Bounds::new(p - point(inset, inset), size(TRACE_DOT, TRACE_DOT)),
+                    self.color,
+                ));
+            }
+            previous = Some(p);
+        }
+        if has_segment && let Ok(path) = path.build() {
+            window.paint_path(path, self.color);
+        }
+        if let Some(x) = cursor {
+            let mut marker = PathBuilder::stroke(TRACE_STROKE);
+            marker.move_to(at(x, 0.));
+            marker.line_to(at(x, 1.));
+            if let Ok(marker) = marker.build() {
+                window.paint_path(marker, self.metrics.focus);
+            }
+        }
+    }
 }
 
 pub(super) fn window_text(window: ReadingWindow, published: Stamp) -> String {

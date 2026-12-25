@@ -1,45 +1,53 @@
-use super::{LiveFeed, LiveSession, LiveUpdate};
-use gpui_kit::{App, AppContext, BackgroundExecutor, Context, Subscription, Task, Window};
+use super::{LiveFeed, LiveSession, LiveUpdate, SharedSample};
+use gpui_kit::{App, Subscription, Task};
+#[cfg(test)]
+use gpui_kit::{BackgroundExecutor, Context, Window};
 
-/// Retain beside the view's latest immutable sample, never inside `render`.
+/// The application owns one consumer, including when it has no windows.
 pub struct LiveBinding {
     session: LiveSession,
     _delivery: Task<()>,
-    _subscriptions: Vec<Subscription>,
-    executor: BackgroundExecutor,
+    _power: [Subscription; 2],
+    #[cfg(test)]
+    view_executor: Option<BackgroundExecutor>,
 }
+
 impl LiveBinding {
     pub fn session(&self) -> &LiveSession {
         &self.session
     }
-    pub fn request_quit(&self, cx: &mut App) {
-        self.session.cancel();
-        let session = self.session.clone();
-        let joined = cx.background_spawn(async move { session.shutdown() });
-        cx.spawn(async move |cx| {
-            report(joined.await);
-            cx.update(|cx| cx.quit());
-        })
-        .detach();
+
+    pub(crate) fn shutdown(&self) {
+        report(self.session.shutdown());
+    }
+
+    pub(crate) fn advanced(&self) -> bool {
+        self.session.0.mailbox.lock().options.advanced
+    }
+
+    /// A window can reopen before the queued sleep/wake reset is delivered.
+    pub(crate) fn is_current(&self, sample: &SharedSample) -> bool {
+        let Ok(sample) = sample.as_ref() else {
+            return false;
+        };
+        // A published sample can be reused until the next scheduled tick.
+        // Read the cadence before locking the mailbox, as lifecycle commands lock control first.
+        let max_age =
+            crate::dashboard_model::MAX_SAMPLE_GAP.max(self.session.interval().duration());
+        let state = self.session.0.mailbox.lock();
+        let stamp = sample.stamp();
+        !state.closed
+            && !state.sleeping
+            && stamp.epoch == state.epoch
+            && stamp.at.elapsed() <= max_age
     }
 }
-impl Drop for LiveBinding {
-    fn drop(&mut self) {
-        self.session.cancel();
-        let session = self.session.clone();
-        self.executor
-            .spawn(async move { report(session.shutdown()) })
-            .detach();
-    }
-}
+
 impl LiveFeed {
-    /// Installs native events once and applies completed updates on the main thread.
-    /// `apply` owns the latest sample; the binding notifies once after it returns.
-    pub fn bind<T: 'static>(
+    pub(crate) fn bind_app(
         self,
-        window: &mut Window,
-        cx: &mut Context<T>,
-        mut apply: impl FnMut(&mut T, LiveUpdate, &mut Context<T>) + 'static,
+        cx: &mut App,
+        mut apply: impl FnMut(LiveUpdate, &mut App) + 'static,
     ) -> LiveBinding {
         let Self {
             session,
@@ -53,6 +61,34 @@ impl LiveFeed {
             let session = session.clone();
             move |_| session.wake()
         });
+        let delivery = cx.spawn({
+            let session = session.clone();
+            async move |cx| {
+                while let Some(update) = updates.next().await {
+                    if session.accepts(&update) {
+                        cx.update(|cx| apply(update, cx));
+                    }
+                }
+            }
+        });
+        LiveBinding {
+            session,
+            _delivery: delivery,
+            _power: [sleep, wake],
+            #[cfg(test)]
+            view_executor: None,
+        }
+    }
+
+    /// A deliberately window-scoped binding for the standalone Kit tests.
+    #[cfg(test)]
+    pub fn bind<T: 'static>(
+        self,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        mut apply: impl FnMut(&mut T, LiveUpdate, &mut Context<T>) + 'static,
+    ) -> LiveBinding {
+        let session = self.session.clone();
         let id = window.window_handle().window_id();
         // These app-lifetime guards must survive the view being released first.
         cx.on_window_closed({
@@ -74,31 +110,31 @@ impl LiveFeed {
             }
         })
         .detach();
-        let delivery = cx.spawn({
-            let session = session.clone();
-            async move |view, cx| {
-                while let Some(update) = updates.next().await {
-                    if !session.accepts(&update) {
-                        continue;
-                    }
-                    if view
-                        .update(cx, |view, cx| {
-                            apply(view, update, cx);
-                            cx.notify();
-                        })
-                        .is_err()
-                    {
-                        session.cancel();
-                        break;
-                    }
-                }
+        let view = cx.weak_entity();
+        let mut binding = self.bind_app(cx, move |update, cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |view, cx| {
+                    apply(view, update, cx);
+                    cx.notify();
+                });
+            } else {
+                session.cancel();
             }
         });
-        LiveBinding {
-            session,
-            _delivery: delivery,
-            _subscriptions: vec![sleep, wake],
-            executor: cx.background_executor().clone(),
+        binding.view_executor = Some(cx.background_executor().clone());
+        binding
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveBinding {
+    fn drop(&mut self) {
+        if let Some(executor) = &self.view_executor {
+            self.session.cancel();
+            let session = self.session.clone();
+            executor
+                .spawn(async move { report(session.shutdown()) })
+                .detach();
         }
     }
 }

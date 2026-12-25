@@ -6,6 +6,10 @@ use mactivity::sampling::SampleInterval;
 use std::{sync::mpsc, thread, time::Duration};
 
 #[cfg(debug_assertions)]
+#[path = "kit_tests/session.rs"]
+mod session;
+
+#[cfg(debug_assertions)]
 impl LiveFeed {
     // Publish on the Kit test thread: the virtual scheduler cannot be woken
     // by a real worker. Keep the production mailbox, receiver and binding.

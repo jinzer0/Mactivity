@@ -1,0 +1,230 @@
+use crate::{
+    dashboard_model::DashboardStream,
+    fixtures::{DiagnosisFixture, FixtureKind, FixtureStep, FixtureStream},
+    live::LiveFeed,
+    start_monitor,
+};
+use gpui_kit::{
+    AppContext, TestAppContext,
+    component::{Theme, ThemeMode},
+    point, px, size,
+    test::TestWindowExt,
+};
+use mactivity::{
+    apps::Owner,
+    metrics::{Interval, Observation, Stamp},
+    sampling::SampleInterval,
+    system::MemoryPressure,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+
+#[gpui_kit::test]
+fn diagnosis_time_cursor(cx: &mut TestAppContext) {
+    let (feed, publish) = LiveFeed::manual();
+    let window = cx.update(|cx| {
+        crate::initialize(cx);
+        assert!(start_monitor(cx, None, |_| Ok(feed)));
+        cx.windows()[0]
+    });
+    let end = Stamp {
+        at: Instant::now() - Duration::from_secs(4),
+        epoch: 0,
+    };
+    let mut fixture = FixtureStream::new(FixtureKind::Cpu40);
+    let mut stream = DashboardStream::default();
+    let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    for remaining in (0..=32).rev() {
+        let stamp = Stamp {
+            at: end.at - Duration::from_secs(remaining),
+            ..end
+        };
+        let previous = Stamp {
+            at: stamp.at - Duration::from_secs(1),
+            ..stamp
+        };
+        let peak = (1..=31).contains(&remaining);
+        fixture.set_next(if peak {
+            FixtureStep::RankCrossover
+        } else {
+            FixtureStep::Steady
+        });
+        let frame = fixture.diagnosis_frame(
+            stamp,
+            DiagnosisFixture {
+                cadence: SampleInterval::default(),
+                cpu: (
+                    Interval::between(previous, stamp).unwrap(),
+                    Observation::Measured(if peak { 90. } else { 40. }),
+                ),
+                used_bytes: Observation::Measured(8_000_000_000),
+                pressure: (stamp, Observation::Measured(MemoryPressure::Normal)),
+                absent_app: (remaining == 0).then(|| Owner::App("/Fixture/Editor.app".into())),
+            },
+        );
+        publish(
+            stamp,
+            Arc::new(stream.present(frame.with_wall_time(wall - Duration::from_secs(remaining)))),
+        );
+    }
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.press("cmd-2", cx);
+        assert!(
+            win.try_find("history-inspect").is_some(),
+            "CPU detail must expose a keyboard-accessible history entry"
+        );
+        win.click("history-900", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        win.click("history-open:/Fixture/Browser.app", cx);
+        let inspector = win.find("process-inspector");
+        assert_eq!(inspector.label(), Some("Browser"));
+        assert_eq!(inspector.focused(), Some(true));
+        win.click("history-900", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for (mode, width, height) in [
+        (ThemeMode::Light, 1100., 720.),
+        (ThemeMode::Dark, 720., 600.),
+    ] {
+        cx.update(|cx| Theme::change(mode, None, cx));
+        cx.simulate_window_resize(window, size(px(width), px(height)));
+        cx.update_window(window, |_, win, cx| {
+            win.render_frame(cx);
+            let chart = win.find("history-chart");
+            assert!(chart.visible());
+            let width = f32::from(chart.bounds().size.width);
+            // Click 10.5 seconds before the fixed endpoint, inside the plateau.
+            let x = 1.5 + (width - 3.) * (1. - 10.5 / 900.);
+            win.click_at(
+                "history-chart",
+                point(px(x), chart.bounds().size.height / 2.),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, win, cx| {
+            win.render_frame(cx);
+            assert_eq!(win.find("history-total").value(), Some("90%"));
+            let leader = win.find("history-leader:/Fixture/Editor.app");
+            assert_eq!(leader.value(), Some("32%"));
+            assert!(win.try_find("history-open:/Fixture/Editor.app").is_none());
+            assert!(win.try_find("process-inspector").is_none());
+        })
+        .unwrap();
+    }
+    let gap = Stamp {
+        at: end.at + Duration::from_secs(1),
+        ..end
+    };
+    fixture.set_next(FixtureStep::Gap);
+    publish(gap, Arc::new(fixture.sample_in(&mut stream, gap)));
+    cx.run_until_parked();
+    let before = cx
+        .update_window(window, |_, win, cx| {
+            win.render_frame(cx);
+            assert_eq!(win.find("history-total").value(), Some("90%"));
+            let before = win.find("history-time").value().unwrap().to_owned();
+            win.press("right", cx);
+            before
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find("history-total").value(), Some("90%"));
+        assert_ne!(win.find("history-time").value(), Some(before.as_str()));
+        win.press("escape", cx);
+        assert_eq!(win.find("history-900").focused(), Some(true));
+        assert!(win.try_find("history-total").is_none());
+        assert!(win.try_find("app-row:/Fixture/Editor.app").is_none());
+        win.press("shift-tab", cx);
+        assert_eq!(win.find("history-60").focused(), Some(true));
+        win.press("enter", cx);
+        focus(win, "history-inspect", cx);
+        win.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("history-missing").is_some());
+        assert!(win.try_find("history-total").is_none());
+        let chart = win.find("history-chart");
+        win.click_at(
+            "history-chart",
+            point(px(4.), chart.bounds().size.height / 2.),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.find("history-gap").visible());
+        assert!(win.try_find("history-total").is_none());
+        win.press("end", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.find("history-missing").visible());
+        win.press("home", cx);
+        win.press("cmd-4", cx);
+        assert!(win.try_find("history-time").is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("history-time").is_none());
+        focus(win, "history-900", cx);
+        win.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| win.press("home", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| win.press("right", cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find("history-total").value(), Some("50%"));
+        assert_eq!(
+            win.find("history-leader:/Fixture/Browser.app").value(),
+            Some("3000 MB")
+        );
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(900));
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.find("history-expired").visible());
+        assert!(win.try_find("history-total").is_none());
+        win.click("history-live", cx);
+        assert_eq!(win.find("history-900").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+fn focus(win: &mut gpui_kit::Window, id: &'static str, cx: &mut gpui_kit::App) {
+    for _ in 0..24 {
+        if win.find(id).focused() == Some(true) {
+            return;
+        }
+        win.press("tab", cx);
+    }
+    panic!("could not reach {id} by keyboard");
+}

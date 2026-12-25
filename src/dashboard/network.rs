@@ -1,6 +1,9 @@
-use super::visual::{
-    Metrics, TraceUnit, fact, heading, hint, missing, reading_provenance, scalar, section, system,
-    trace, transfer, transfer_rate, window_text,
+use super::{
+    metric_motion::progress,
+    visual::{
+        Metrics, TraceUnit, fact, fact_with_value, heading, hint, missing, number,
+        reading_provenance, scalar, section, system, trace, transfer, transfer_rate, window_text,
+    },
 };
 use crate::dashboard_model::{DashboardSample, Resource, TrendKey, current_value};
 use gpui_kit::component::v_flex;
@@ -10,10 +13,71 @@ use mactivity::{
     metrics::{Missing, Observation},
     system::TransferScope,
 };
+use std::time::{Duration, Instant};
+
+#[cfg(all(test, debug_assertions))]
+#[path = "network_route_tests.rs"]
+mod route_tests;
 
 const APP_TRACE_HEIGHT: Rems = Rems(3.);
+const ROUTE_HIGHLIGHT: Duration = Duration::from_millis(300);
 
-pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics) -> Div {
+#[derive(Default)]
+pub(super) struct RouteFeedback {
+    epoch: Option<u64>,
+    last_measured: Option<String>,
+    started: Option<Instant>,
+}
+
+impl RouteFeedback {
+    pub(super) fn update(
+        &mut self,
+        sample: Option<&DashboardSample>,
+        now: Instant,
+        eligible: bool,
+    ) {
+        let epoch = sample.map(|sample| sample.stamp().epoch);
+        if self.epoch != epoch {
+            self.clear();
+            self.epoch = epoch;
+        }
+        let route = match system(sample) {
+            Observation::Measured(native)
+            | Observation::Partial {
+                subtotal: native, ..
+            } => match &native.network.default {
+                Observation::Measured(name) => Some(name),
+                Observation::Partial { .. } | Observation::Missing(_) => None,
+            },
+            Observation::Missing(_) => None,
+        };
+        if !eligible || route.is_none() {
+            self.cancel();
+        }
+        // A gap may suppress feedback, but it cannot establish a new route.
+        if let Some(name) = route
+            && self.last_measured.as_deref() != Some(name.as_str())
+        {
+            self.started = (eligible && self.last_measured.is_some()).then_some(now);
+            self.last_measured = Some(name.clone());
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.started = None;
+    }
+
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn at(&self, now: Instant) -> Option<f32> {
+        self.started
+            .and_then(|start| progress(start, now, ROUTE_HIGHLIGHT))
+    }
+}
+
+pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Option<f32>) -> Div {
     let mut route = section(m, "기본 물리 경로");
     let mut other = None;
     match system(sample) {
@@ -27,8 +91,33 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics) -> Div {
                     (None, missing(reason))
                 }
             };
+            let value = number(label.clone()).text_sm().relative();
+            let value = if let Some(t) = primary.and(feedback) {
+                value
+                    .bg(m.trace(Resource::Cpu).opacity(0.26 * (1. - t)))
+                    .child(
+                        canvas(
+                            |bounds, window, cx| {
+                                if !cx.reduce_motion()
+                                    && window.is_visible()
+                                    && window.content_mask().bounds.intersects(&bounds)
+                                {
+                                    window.request_animation_frame();
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .id("network-route-highlight")
+                    .test_support()
+                    .into_any_element()
+            } else {
+                value.into_any_element()
+            };
             route = route.child(
-                fact(m, "기본 경로 물리 인터페이스", label.clone())
+                fact_with_value(m, "기본 경로 물리 인터페이스", value)
                     .id("network-default-interface")
                     .role(Role::Label)
                     .aria_value(label)
@@ -97,8 +186,13 @@ fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
 
     body.children(apps.map(|(app, path)| {
         let usage = app.activity().usage();
-        let channels: [(_, _, _, fn(Owner) -> TrendKey); 2] = [
-            ("receive", "수신", &usage.received, TrendKey::AppReceived),
+        let channels = [
+            (
+                "receive",
+                "수신",
+                &usage.received,
+                TrendKey::AppReceived as fn(Owner) -> TrendKey,
+            ),
             ("send", "송신", &usage.sent, TrendKey::AppSent),
         ];
         v_flex()

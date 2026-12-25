@@ -3,6 +3,7 @@
 compile_error!("Mactivity supports only Apple Silicon macOS (aarch64-apple-darwin).");
 
 pub mod apps;
+pub mod mac_status;
 pub mod metrics;
 pub mod power;
 pub mod sampling;

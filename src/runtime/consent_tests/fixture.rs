@@ -1,0 +1,192 @@
+use super::Simulated;
+use crate::{
+    dashboard_model::{DashboardStream, history::SampleKey},
+    fixtures::{DiagnosisFixture, FixtureStream},
+    live::{LiveSession, SharedSample},
+    preferences::diagnosis::StoreStatus,
+};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, ScrollDelta, TestAppContext, Window, point, px,
+    test::TestWindowExt,
+};
+use mactivity::{
+    mac_status::NotificationAuthorization as Authorization,
+    metrics::{Interval, Observation, Stamp},
+    sampling::SampleInterval,
+    system::MemoryPressure,
+};
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+pub(super) const UTC: Duration = Duration::from_secs(2_000_000_000);
+pub(super) const WAIT: Duration = Duration::from_secs(3);
+
+pub(super) fn drive(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    input: impl FnOnce(&mut Window, &mut App),
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        input(window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+pub(super) fn click_setting(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) {
+    drive(cx, handle, |window, cx| {
+        if !window.find(id).visible() {
+            let target = window.find(id).bounds().center().y;
+            let viewport = window.find("interval-settings").bounds().center().y;
+            window.scroll(
+                "interval-settings",
+                ScrollDelta::Pixels(point(px(0.), viewport - target)),
+                cx,
+            );
+        }
+        window.click(id, cx);
+    });
+}
+
+pub(super) struct Samples {
+    pub(super) clock: Arc<AtomicU64>,
+    pub(super) stream: DashboardStream,
+    pub(super) fixture: FixtureStream,
+    pub(super) base: Instant,
+    pub(super) next: u64,
+}
+
+impl Samples {
+    pub(super) fn publish(
+        &mut self,
+        count: u64,
+        high: bool,
+        publish: &impl Fn(Stamp, SharedSample),
+    ) -> Option<SampleKey> {
+        let mut event = None;
+        for _ in 0..count {
+            self.next += 1;
+            self.clock.store(self.next, Ordering::SeqCst);
+            let stamp = Stamp {
+                at: self.base + Duration::from_secs(self.next),
+                epoch: 0,
+            };
+            let input = DiagnosisFixture {
+                cadence: SampleInterval::default(),
+                cpu: (
+                    Interval::between(
+                        Stamp {
+                            at: stamp.at - Duration::from_secs(1),
+                            ..stamp
+                        },
+                        stamp,
+                    )
+                    .unwrap(),
+                    Observation::Measured(if high { 90. } else { 40. }),
+                ),
+                used_bytes: Observation::Measured(8_000_000_000),
+                pressure: (stamp, Observation::Measured(MemoryPressure::Normal)),
+                absent_app: None,
+            };
+            let frame = self
+                .fixture
+                .diagnosis_frame(stamp, input)
+                .with_wall_time(SystemTime::UNIX_EPOCH + UTC + Duration::from_secs(self.next));
+            let sample = Arc::new(self.stream.present(frame));
+            if let Some(load) = sample.as_ref().as_ref().unwrap().events().first() {
+                assert!(event.replace(load.sample.key()).is_none());
+            }
+            publish(stamp, sample);
+        }
+        event
+    }
+}
+
+pub(super) fn exercise_authorization(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    sim: &Simulated,
+    wait: impl Fn(),
+) {
+    sim.set_authorization(Authorization::Denied);
+    click_setting(cx, window, "notify-sustained");
+    wait();
+    assert_eq!(
+        sim.prompts(),
+        0,
+        "denied OS permission must not be prompted again"
+    );
+    click_setting(cx, window, "notify-sustained");
+    wait();
+    sim.set_authorization(Authorization::NotDetermined);
+    sim.hold_replies();
+    click_setting(cx, window, "notify-sustained");
+    wait();
+    cx.update(|cx| sim.reply(cx)); // undetermined; queues the user's prompt result
+    click_setting(cx, window, "notify-sustained");
+    wait();
+    sim.set_authorization(Authorization::Denied);
+    click_setting(cx, window, "notify-sustained");
+    wait();
+    cx.update(|cx| sim.reply(cx)); // old grant: a new opt-in is still awaiting its own query
+    drive(cx, window, |window, _| {
+        assert!(
+            window
+                .find("alert-status")
+                .label()
+                .unwrap()
+                .contains("확인하고 있습니다")
+        );
+    });
+    cx.update(|cx| sim.reply(cx)); // current query: denied
+    sim.release_replies();
+    assert_eq!(sim.prompts(), 1);
+
+    click_setting(cx, window, "notify-sustained");
+    wait();
+    sim.set_authorization(Authorization::NotDetermined);
+    click_setting(cx, window, "notify-sustained");
+    wait();
+    assert_eq!(sim.prompts(), 2);
+}
+
+pub(super) fn exercise_erasure(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    (session, summaries_path): (&LiveSession, &Path),
+    wait: impl Fn(),
+) {
+    click_setting(cx, window, "clear-spike-summaries");
+    let cleared = session.diagnosis().unwrap();
+    assert!(cleared.summaries.is_empty() && cleared.preferences.record_spikes);
+    wait();
+    assert!(!summaries_path.exists());
+    std::fs::create_dir(summaries_path).unwrap();
+    click_setting(cx, window, "clear-spike-summaries");
+    wait();
+    assert!(matches!(
+        session.diagnosis().unwrap().status,
+        StoreStatus::Failed(_)
+    ));
+    assert!(session.diagnosis().unwrap().recording.is_none());
+    drive(cx, window, |window, _| {
+        assert!(
+            window
+                .find("record-status")
+                .label()
+                .unwrap()
+                .contains("실패")
+        );
+    });
+    std::fs::remove_dir(summaries_path).unwrap();
+    click_setting(cx, window, "clear-spike-summaries");
+    wait();
+    assert!(session.diagnosis().unwrap().recording.is_some());
+}

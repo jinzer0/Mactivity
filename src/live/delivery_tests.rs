@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(debug_assertions)]
+#[path = "delivery_tests/diagnosis.rs"]
+mod diagnosis;
 use crate::dashboard_model::{DashboardStream, ProducerFrame, Resource};
 use mactivity::metrics::{Missing, Observation};
 use std::{
