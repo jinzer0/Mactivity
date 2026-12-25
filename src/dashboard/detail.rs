@@ -1,13 +1,15 @@
 use super::{
     DashboardView, ReturnToApp,
-    overview::{cores, resource_card},
+    insight::app_totals,
+    overview::resource_card,
     visual::{
         COLLECTION_HEIGHT, Metrics, TraceUnit, fact, heading, hint, horizontal_bar, logical_io,
-        missing, number, section, trace,
+        missing, number, scalar, section, trace,
     },
 };
 use crate::dashboard_model::{
-    ActivityPresentation, DashboardSample, ProcessSelection, Resource, TrendKey, missing_text,
+    ActivityPresentation, DashboardSample, ProcessSelection, Resource, TrendKey, WindowState,
+    missing_text,
 };
 use gpui_kit::component::{
     Icon, IconName, Selectable, Sizable,
@@ -20,14 +22,169 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
     apps::Owner,
-    metrics::{Missing, Observation},
+    metrics::{Missing, Observation, ProcessId},
 };
+use std::time::{Duration, Instant};
 
 const APP_TRACE_HEIGHT: Rems = Rems(2.5);
+const DETAIL_TINT: Duration = Duration::from_millis(180);
 // Give both panes room for names and values after the navigation rail and page insets.
 const DETAIL_PANE_BASIS: Rems = Rems(20.);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessIssue {
+    Exited(ProcessId),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailCue {
+    AppHeader,
+    ProcessIdentity(ProcessId),
+    AppMissing,
+    ProcessStatus(ProcessIssue),
+}
+
+#[derive(Default)]
+pub(super) struct DetailFeedback {
+    // One slot: a newer cue replaces the previous one rather than queuing behind it.
+    cue: Option<(Resource, DetailCue, Instant)>,
+}
+
+impl DetailFeedback {
+    pub(super) fn clear_cue(&mut self) {
+        self.cue = None;
+    }
+
+    fn start(&mut self, resource: Resource, cue: DetailCue, now: Option<Instant>) {
+        self.cue = now.map(|now| (resource, cue, now));
+    }
+
+    fn at(&self, resource: Resource, time: Option<Instant>) -> Option<(DetailCue, f32)> {
+        let (target, cue, start) = self.cue?;
+        let elapsed = time?.saturating_duration_since(start);
+        if resource != target || elapsed >= DETAIL_TINT {
+            return None;
+        }
+        let remaining = 1. - elapsed.as_secs_f32() / DETAIL_TINT.as_secs_f32();
+        Some((cue, 0.14 * remaining * remaining))
+    }
+}
+
+#[derive(Default)]
+struct DetailStatus {
+    app_present: bool,
+    app_missing: bool,
+    process_issue: Option<ProcessIssue>,
+}
+
+impl DetailStatus {
+    fn read(state: &WindowState, resource: Resource, sample: &DashboardSample) -> Self {
+        let app = state.selected_app(resource);
+        let app_present = app.is_some_and(|owner| sample.app(owner).is_some());
+        Self {
+            app_present,
+            app_missing: app.is_some() && !app_present && sample.apps_reason().is_none(),
+            process_issue: match state.process_selection(resource, sample) {
+                ProcessSelection::None | ProcessSelection::Live(_) => None,
+                ProcessSelection::Exited(id) => Some(ProcessIssue::Exited(id)),
+                ProcessSelection::Unavailable(_) => Some(ProcessIssue::Unavailable),
+            },
+        }
+    }
+
+    fn entry_from(&self, previous: Self) -> Option<DetailCue> {
+        // If both change in one sample, the selected process is the more specific cue.
+        if let Some(issue) = self.process_issue
+            && previous.process_issue != Some(issue)
+        {
+            return Some(DetailCue::ProcessStatus(issue));
+        }
+        (self.app_missing && !previous.app_missing).then_some(DetailCue::AppMissing)
+    }
+
+    fn supports(&self, cue: DetailCue) -> bool {
+        match cue {
+            DetailCue::AppHeader => self.app_present,
+            DetailCue::ProcessIdentity(_) => self.app_present && self.process_issue.is_none(),
+            DetailCue::AppMissing => self.app_missing,
+            DetailCue::ProcessStatus(issue) => self.process_issue == Some(issue),
+        }
+    }
+}
+
 impl DashboardView {
+    pub(super) fn update_detail_feedback(
+        &mut self,
+        sample: Option<&DashboardSample>,
+        cx: &Context<Self>,
+    ) {
+        let (Some(resource), Some(sample)) = (self.resource(), sample) else {
+            self.detail_feedback.clear_cue();
+            return;
+        };
+        if !self.allows_motion(cx) {
+            self.detail_feedback.clear_cue();
+            return;
+        }
+        // Selection is retained by the model. Compare both snapshots with the same
+        // selection; a different resource tab already has the current snapshot.
+        let previous = self.sample().map_or_else(DetailStatus::default, |last| {
+            DetailStatus::read(&self.state, resource, last)
+        });
+        let next = DetailStatus::read(&self.state, resource, sample);
+        if let Some(cue) = next.entry_from(previous) {
+            self.detail_feedback
+                .start(resource, cue, Some(cx.background_executor().now()));
+        } else if self
+            .detail_feedback
+            .cue
+            .is_some_and(|(_, cue, _)| !next.supports(cue))
+        {
+            self.detail_feedback.clear_cue();
+        }
+    }
+
+    pub(super) fn detail_app_selected(
+        &mut self,
+        resource: Resource,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let present = self.state.selected_app(resource).is_some_and(|owner| {
+            self.sample()
+                .is_some_and(|sample| sample.app(owner).is_some())
+        });
+        let now = (present && window.is_visible() && self.allows_motion(cx))
+            .then(|| cx.background_executor().now());
+        self.detail_feedback
+            .start(resource, DetailCue::AppHeader, now);
+    }
+
+    fn select_detail_process(
+        &mut self,
+        resource: Resource,
+        id: ProcessId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.selected_process(resource) == Some(id) {
+            return;
+        }
+        self.state.select_process(resource, id);
+        let live = self.sample().is_some_and(|sample| {
+            matches!(
+                self.state.process_selection(resource, sample),
+                ProcessSelection::Live(_)
+            )
+        });
+        let now = (live && window.is_visible() && self.allows_motion(cx))
+            .then(|| cx.background_executor().now());
+        self.detail_feedback
+            .start(resource, DetailCue::ProcessIdentity(id), now);
+        cx.notify();
+    }
+
     pub(super) fn resource_page(
         &self,
         r: Resource,
@@ -36,14 +193,26 @@ impl DashboardView {
         m: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
+        let history = self.history_graph(r, sample, m, cx);
+        if self.history.is_open()
+            && let Some(history) = history
+        {
+            return history;
+        }
         let summary = v_flex()
             .p_2()
             .gap_2()
             .border_1()
             .rounded(m.radius)
             .border_color(m.border)
-            .child(resource_card(sample, r, false, m))
-            .when(r == Resource::Cpu, |d| d.child(cores(sample, m)));
+            .child(resource_card(
+                sample,
+                r,
+                false,
+                m.without_trace(history.is_some()),
+            ))
+            .children(history)
+            .when(r == Resource::Cpu, |d| d.child(self.cores(sample, m, cx)));
         let Some(sample) = sample else {
             return v_flex()
                 .gap_4()
@@ -54,19 +223,43 @@ impl DashboardView {
         let rows = self.state.rows(r, sample, &query);
         let selected = self.state.selected_app(r);
         let app = selected.and_then(|owner| sample.app(owner));
+        let motion_time = self
+            .allows_motion(cx)
+            .then(|| cx.background_executor().now());
+        let cue = self.detail_feedback.at(r, motion_time);
         let [denied, stale, unavailable] = sample.skipped();
-        let app_help = match r {
-            Resource::Cpu => "기기 전체 CPU 용량 기준 · 행 순서 고정",
-            Resource::Gpu => "앱 GPU 실행 시간은 ms/s로 표시합니다. 장치 사용률과 다른 값입니다.",
-            Resource::Ram => "물리 메모리 기준 · 사용량은 MB · 행 순서 고정",
+        let (list_title, app_help) = match r {
+            Resource::Cpu => ("앱별 사용량", "기기 전체 CPU 용량 기준"),
+            Resource::Gpu => (
+                "앱과 프로세스",
+                "앱과 프로세스의 GPU 사용량은 측정하지 않습니다.",
+            ),
+            Resource::Ram => ("앱별 사용량", "물리 메모리 기준 · 사용량은 MB"),
         };
         let list = v_flex()
             .flex_1()
             .when(!narrow, |d| d.flex_basis(DETAIL_PANE_BASIS))
             .min_w_0()
             .gap_2()
-            .child(heading("앱별 사용량"))
-            .child(hint(m, app_help))
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_1()
+                    .child(heading(list_title))
+                    .when(r != Resource::Gpu, |d| d.child(self.app_sort(r, cx))),
+            )
+            .when(r == Resource::Gpu, |d| {
+                d.child(
+                    hint(m, app_help)
+                        .id("gpu-app-unsupported")
+                        .role(Role::Label)
+                        .aria_label(app_help)
+                        .test_support(),
+                )
+            })
+            .when(r != Resource::Gpu, |d| d.child(hint(m, app_help)))
             .child(
                 Input::new(self.search_for(r))
                     .id("app-search")
@@ -126,6 +319,12 @@ impl DashboardView {
                         let owner = app.owner().clone();
                         let focus = self.rows.get(&owner)?;
                         let activity = app.activity();
+                        let is_selected = selected == Some(&owner);
+                        let pin = if r != Resource::Gpu && self.state.is_pinned(&owner) {
+                            " · 관심 앱"
+                        } else {
+                            ""
+                        };
                         let button = Button::new(app_id(&owner))
                             .ghost()
                             .h_auto()
@@ -134,9 +333,9 @@ impl DashboardView {
                             .py_1()
                             .min_w_0()
                             .track_focus(focus)
-                            .selected(selected == Some(&owner))
+                            .selected(is_selected)
                             .accessibility_label(format!(
-                                "{} · {} · 프로세스 {}",
+                                "{} · {} · 프로세스 {}{pin}",
                                 app.name(),
                                 activity.text(r),
                                 app.processes().len()
@@ -147,10 +346,21 @@ impl DashboardView {
                                     .min_w_0()
                                     .gap_1()
                                     .child(row_heading(m, app.name(), activity.text(r)))
-                                    .child(hint(m, format!("프로세스 {}개", app.processes().len())))
+                                    .child(hint(
+                                        m,
+                                        format!("프로세스 {}개{pin}", app.processes().len()),
+                                    ))
                                     .children(activity_note(activity, r).map(|n| hint(m, n)))
                                     .when(r != Resource::Gpu, |d| {
-                                        d.child(horizontal_bar(m, activity.percent(r), m.trace(r)))
+                                        let value = activity.percent(r);
+                                        if !is_selected {
+                                            return d.child(horizontal_bar(m, value, m.trace(r)));
+                                        }
+                                        let fill = scalar(value).map(|v| match motion_time {
+                                            Some(now) => self.selected_bar_at(r, v, now),
+                                            None => (super::core_motion::fraction(v), false),
+                                        });
+                                        d.child(selected_bar(m, r, fill))
                                     }),
                             )
                             .on_click(cx.listener(move |this, _, win, cx| {
@@ -160,11 +370,17 @@ impl DashboardView {
                     })),
             );
         let inspector_label = app.map_or("프로세스 상세", |a| a.name()).to_owned();
+        let title = tinted(
+            heading(inspector_label.clone()).truncate(),
+            m.trace(Resource::Cpu),
+            cue.filter(|_| app.is_some()),
+            DetailCue::AppHeader,
+        );
         let mut process_list = None;
         let mut inspector = v_flex()
             .id("process-inspector")
             .role(Role::Group)
-            .aria_label(inspector_label.clone())
+            .aria_label(inspector_label)
             .test_support()
             .flex_1()
             .when(!narrow, |d| d.flex_basis(DETAIL_PANE_BASIS))
@@ -178,27 +394,41 @@ impl DashboardView {
             .track_focus(&self.inspector)
             .key_context("MactivityInspector")
             .on_action(cx.listener(|this, _: &ReturnToApp, win, cx| this.return_to_app(win, cx)))
-            .child(heading(inspector_label).truncate());
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .min_w_0()
+                    .child(title)
+                    .children(
+                        app.filter(|app| {
+                            r != Resource::Gpu && matches!(app.owner(), Owner::App(_))
+                        })
+                        .map(|app| self.app_pin(app.owner(), cx)),
+                    ),
+            );
         if let Some(app) = app {
             let activity = app.activity();
             inspector = inspector
-                .child(fact(
-                    m,
-                    format!("프로세스 {}개 · 앱 합계", app.processes().len()),
-                    activity.text(r),
-                ))
-                .children(activity_note(activity, r).map(|n| hint(m, n)))
+                .child(app_totals(m, app, sample))
                 .child(hint(m, owner_note(app.owner())))
-                .child(trace(
-                    m,
-                    sample.timeline(&TrendKey::App(app.owner().clone(), r)),
-                    m.trace(r),
-                    APP_TRACE_HEIGHT,
-                    match r {
-                        Resource::Gpu => TraceUnit::MillisecondsPerSecond,
-                        Resource::Cpu | Resource::Ram => TraceUnit::Percent,
+                .when(
+                    activity.usage().gpu.value != Observation::Missing(mactivity::apps::APP_GPU)
+                        || r != Resource::Gpu,
+                    |d| {
+                        d.child(div().id("app-resource-trend").test_support().child(trace(
+                            m,
+                            sample.timeline(&TrendKey::App(app.owner().clone(), r)),
+                            m.trace(r),
+                            APP_TRACE_HEIGHT,
+                            match r {
+                                Resource::Gpu => TraceUnit::MillisecondsPerSecond,
+                                Resource::Cpu | Resource::Ram => TraceUnit::Percent,
+                            },
+                        )))
                     },
-                ));
+                );
             let processes = self.state.processes(r, sample, &query);
             if processes.is_empty() && !query.trim().is_empty() {
                 inspector = inspector.child(hint(m, "이 앱에 검색과 일치하는 프로세스 없음"));
@@ -234,23 +464,26 @@ impl DashboardView {
                                         hint(m, format!("실행 파일 확인: {}", missing_text(reason)))
                                     })),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.select_process(r, id);
-                                cx.notify();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_detail_process(r, id, window, cx);
                             }))
                     })),
             );
         } else {
-            inspector = inspector.child(hint(
-                m,
-                if let Some(reason) = sample.apps_reason() {
-                    missing(reason)
-                } else if selected.is_some() {
-                    "선택한 앱이 현재 표본에 없습니다.".into()
-                } else {
-                    "앱을 선택하면 여기에 프로세스가 표시됩니다.".into()
-                },
-            ));
+            inspector = if let Some(reason) = sample.apps_reason() {
+                inspector.child(hint(m, missing(reason)))
+            } else if selected.is_some() {
+                const APP_MISSING: &str = "선택한 앱이 현재 표본에 없습니다.";
+                inspector.child(
+                    tinted(hint(m, APP_MISSING), m.caution, cue, DetailCue::AppMissing)
+                        .id("selected-app-missing")
+                        .role(Role::Label)
+                        .aria_label(APP_MISSING)
+                        .test_support(),
+                )
+            } else {
+                inspector.child(hint(m, "앱을 선택하면 여기에 프로세스가 표시됩니다."))
+            };
         }
         inspector = inspector
             .children(match self.state.process_selection(r, sample) {
@@ -267,20 +500,30 @@ impl DashboardView {
                     Some(process_status(
                         label,
                         section(m, "선택한 프로세스")
-                            .child(fact(m, identity, value))
+                            .child(process_identity(m, r, p.id(), identity, value, cue))
                             .children(note.map(|n| hint(m, n)))
                             .child(logical_io(m, p.activity(), sample.stamp())),
                     ))
                 }
                 ProcessSelection::Exited(id) => Some(process_status(
                     format!("PID {} · 종료됨", id.pid),
-                    section(m, "선택한 프로세스")
-                        .child(fact(m, format!("PID {}", id.pid), "종료됨"))
-                        .child(hint(m, "같은 PID의 새 프로세스로 선택을 바꾸지 않습니다.")),
+                    tinted(
+                        section(m, "선택한 프로세스")
+                            .child(fact(m, format!("PID {}", id.pid), "종료됨"))
+                            .child(hint(m, "같은 PID의 새 프로세스로 선택을 바꾸지 않습니다.")),
+                        m.caution,
+                        cue,
+                        DetailCue::ProcessStatus(ProcessIssue::Exited(id)),
+                    ),
                 )),
                 ProcessSelection::Unavailable(reason) => Some(process_status(
                     format!("선택한 프로세스 · {}", missing(reason)),
-                    section(m, "선택한 프로세스").child(hint(m, missing(reason))),
+                    tinted(
+                        section(m, "선택한 프로세스").child(hint(m, missing(reason))),
+                        m.caution,
+                        cue,
+                        DetailCue::ProcessStatus(ProcessIssue::Unavailable),
+                    ),
                 )),
             })
             .children(process_list);
@@ -303,6 +546,98 @@ impl DashboardView {
                 "⌘F 검색 · ↑ ↓ 앱 선택 · Return 상세 · Esc 앱 행으로",
             ))
     }
+}
+
+fn tinted(target: Div, color: Hsla, cue: Option<(DetailCue, f32)>, kind: DetailCue) -> Div {
+    let Some((current, opacity)) = cue else {
+        return target;
+    };
+    if current != kind {
+        return target;
+    }
+    let id = match kind {
+        DetailCue::AppHeader => "detail-app-header-cue",
+        DetailCue::ProcessIdentity(_) => "detail-process-identity-cue",
+        DetailCue::AppMissing => "detail-app-missing-cue",
+        DetailCue::ProcessStatus(_) => "detail-process-status-cue",
+    };
+    target
+        .relative()
+        .rounded_sm()
+        .bg(color.opacity(opacity))
+        .child(
+            div()
+                .id(id)
+                .test_support()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .child(visible_animation_frame()),
+        )
+}
+
+// Same layout as fact(), but only the name/PID label can carry the selection tint.
+fn process_identity(
+    m: Metrics,
+    resource: Resource,
+    id: ProcessId,
+    identity: String,
+    value: String,
+    cue: Option<(DetailCue, f32)>,
+) -> Div {
+    h_flex()
+        .min_w_0()
+        .flex_wrap()
+        .justify_between()
+        .gap_x_3()
+        .gap_y_1()
+        .py_1()
+        .border_b_1()
+        .border_color(m.border)
+        .child(tinted(
+            div().text_sm().child(identity),
+            m.trace(resource),
+            cue,
+            DetailCue::ProcessIdentity(id),
+        ))
+        .child(number(value).text_sm())
+}
+
+fn selected_bar(m: Metrics, r: Resource, fill: Option<(f32, bool)>) -> impl IntoElement {
+    div()
+        .id("selected-app-bar")
+        .test_support()
+        .relative()
+        .h_1()
+        .w_full()
+        .rounded_full()
+        .bg(m.track)
+        .overflow_hidden()
+        .children(fill.map(|(width, _)| {
+            div()
+                .id("selected-app-fill")
+                .test_support()
+                .w(relative(width))
+                .h_full()
+                .bg(m.trace(r))
+        }))
+        .when(matches!(fill, Some((_, true))), |track| {
+            track.child(visible_animation_frame())
+        })
+}
+
+fn visible_animation_frame() -> impl IntoElement {
+    canvas(
+        |bounds, window, _| {
+            if window.is_visible() && window.content_mask().bounds.intersects(&bounds) {
+                window.request_animation_frame();
+            }
+        },
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .size_full()
 }
 
 fn process_status(label: String, body: Div) -> impl IntoElement {
@@ -329,6 +664,9 @@ fn owner_note(owner: &Owner) -> &'static str {
 }
 
 fn activity_note<S>(a: &ActivityPresentation<S>, r: Resource) -> Option<String> {
+    if r == Resource::Gpu && a.usage().gpu.value == Observation::Missing(mactivity::apps::APP_GPU) {
+        return None;
+    }
     let note = a.note(r)?;
     match a.value(r) {
         Observation::Partial { reason, .. } => Some(format!("{note} · {}", missing_text(reason))),
@@ -361,3 +699,7 @@ fn row_heading(m: Metrics, name: &str, value: String) -> Div {
                 .test_support(),
         )
 }
+
+#[cfg(all(test, debug_assertions))]
+#[path = "detail_feedback_tests.rs"]
+mod tests;

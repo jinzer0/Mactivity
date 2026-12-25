@@ -1,0 +1,265 @@
+use super::DashboardView;
+use crate::{
+    dashboard_model::{ClockError, DashboardSample, DashboardStream, ProducerFrame},
+    fixtures::{FixtureKind, FixtureStep, FixtureStream},
+};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Bounds, Entity, ScrollDelta, TestAppContext, Window,
+    WindowBounds, WindowOptions, WindowVisibility, point, px, size, test::TestWindowExt,
+};
+use mactivity::{apps::AppSnapshot, metrics::Stamp};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const BROWSER: &str = "app-row:/Fixture/Browser.app";
+const PROCESS: &str = "process-102-1";
+const APP_CUE: &str = "detail-app-header-cue";
+const IDENTITY_CUE: &str = "detail-process-identity-cue";
+const APP_MISSING_CUE: &str = "detail-app-missing-cue";
+const PROCESS_STATUS_CUE: &str = "detail-process-status-cue";
+
+struct Inspector {
+    window: AnyWindowHandle,
+    view: Entity<DashboardView>,
+    stream: FixtureStream,
+    at: Instant,
+}
+
+impl Inspector {
+    fn open(cx: &mut TestAppContext) -> Self {
+        let (window, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            DashboardView::bind_keys(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1200.), px(1200.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| DashboardView::new(window, cx)),
+            )
+            .unwrap()
+        });
+        Self {
+            window,
+            view,
+            stream: FixtureStream::new(FixtureKind::parse("cpu40").unwrap()),
+            at: cx.executor().now(),
+        }
+    }
+
+    fn stamp(&mut self) -> Stamp {
+        self.at += Duration::from_secs(1);
+        Stamp {
+            at: self.at,
+            epoch: 1,
+        }
+    }
+
+    fn publish(&self, cx: &mut TestAppContext, sample: Result<DashboardSample, ClockError>) {
+        cx.update(|cx| {
+            self.view
+                .update(cx, |view, cx| view.update_snapshot(Arc::new(sample), cx))
+        });
+    }
+
+    fn step(&mut self, cx: &mut TestAppContext, step: FixtureStep) {
+        let stamp = self.stamp();
+        self.stream.set_next(step);
+        let sample = self.stream.sample(stamp);
+        self.publish(cx, sample);
+    }
+
+    fn no_apps(&mut self, cx: &mut TestAppContext) {
+        let stamp = self.stamp();
+        let apps = AppSnapshot {
+            stamp,
+            logical_cpus: Ok(8),
+            groups: Vec::new(),
+            skipped_denied: 0,
+            skipped_stale: 0,
+            skipped_unavailable: 0,
+        };
+        self.publish(
+            cx,
+            DashboardStream::default().present(ProducerFrame::new(stamp).with_apps(Ok(apps))),
+        );
+    }
+
+    fn draw<T>(
+        &self,
+        cx: &mut TestAppContext,
+        inspect: impl FnOnce(&mut Window, &mut App) -> T,
+    ) -> T {
+        cx.update_window(self.window, |_, window, cx| {
+            window.render_frame(cx);
+            inspect(window, cx)
+        })
+        .unwrap()
+    }
+}
+
+#[gpui_kit::test]
+fn only_the_fresh_process_identity_flashes_on_each_resource(cx: &mut TestAppContext) {
+    let mut inspector = Inspector::open(cx);
+    inspector.step(cx, FixtureStep::Steady);
+
+    for tab in ["cmd-2", "cmd-3", "cmd-4"] {
+        let row_bounds = inspector.draw(cx, |window, cx| {
+            window.press(tab, cx);
+            window.click(BROWSER, cx);
+            assert!(window.find(APP_CUE).visible());
+            window.click(PROCESS, cx);
+            assert!(window.try_find(APP_CUE).is_none());
+            let identity = window.find(IDENTITY_CUE);
+            assert!(identity.visible());
+            assert!(
+                identity.bounds().size.width < window.find("selected-process").bounds().size.width
+            );
+            window.find(PROCESS).bounds()
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        inspector.step(cx, FixtureStep::Steady);
+        inspector.draw(cx, |window, cx| window.click(PROCESS, cx));
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        inspector.draw(cx, |window, _| {
+            assert!(window.try_find(APP_CUE).is_none());
+            assert!(window.try_find(IDENTITY_CUE).is_none());
+            assert_eq!(window.find(PROCESS).bounds(), row_bounds);
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn unavailable_and_pid_reuse_show_immediately_but_only_flash_on_entry(cx: &mut TestAppContext) {
+    let mut inspector = Inspector::open(cx);
+    inspector.step(cx, FixtureStep::Steady);
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-2", cx);
+        window.click(BROWSER, cx);
+        window.click(PROCESS, cx);
+        assert!(window.find(IDENTITY_CUE).visible());
+    });
+
+    inspector.step(cx, FixtureStep::Gap);
+    inspector.draw(cx, |window, _| {
+        assert!(window.find(PROCESS_STATUS_CUE).visible());
+        assert!(window.try_find(IDENTITY_CUE).is_none());
+        let selected = window.find("selected-process");
+        assert!(selected.label().unwrap().contains("측정할 수 없음"));
+        assert!(!selected.label().unwrap().contains("종료됨"));
+        assert!(window.try_find(APP_MISSING_CUE).is_none());
+    });
+    cx.executor().advance_clock(Duration::from_millis(100));
+    inspector.step(cx, FixtureStep::Gap);
+    cx.executor().advance_clock(Duration::from_millis(100));
+    inspector.draw(cx, |window, _| {
+        assert!(window.try_find(PROCESS_STATUS_CUE).is_none());
+    });
+
+    inspector.step(cx, FixtureStep::ExitAndReuse);
+    inspector.draw(cx, |window, _| {
+        assert!(window.find(PROCESS_STATUS_CUE).visible());
+        assert_eq!(
+            window.find("selected-process").label(),
+            Some("PID 102 · 종료됨")
+        );
+        assert!(window.try_find(PROCESS).is_none());
+    });
+
+    cx.executor().advance_clock(Duration::from_millis(100));
+    inspector.step(cx, FixtureStep::ExitAndReuse);
+    cx.executor().advance_clock(Duration::from_millis(100));
+    inspector.draw(cx, |window, cx| {
+        assert!(window.try_find(PROCESS_STATUS_CUE).is_none());
+        assert_eq!(
+            window.find("selected-process").label(),
+            Some("PID 102 · 종료됨")
+        );
+        // A replacement identity appends after the existing stable process rows.
+        window.scroll(
+            "process-101-1",
+            ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+            cx,
+        );
+        window.click("process-102-2", cx);
+        assert!(window.find(IDENTITY_CUE).visible());
+        assert!(
+            !window
+                .find("selected-process")
+                .label()
+                .unwrap()
+                .contains("종료됨")
+        );
+    });
+
+    cx.update(|cx| inspector.view.update(cx, DashboardView::clear_snapshot));
+    inspector.draw(cx, |window, _| {
+        assert!(window.try_find("selected-process").is_none());
+        assert!(window.try_find(PROCESS_STATUS_CUE).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn hidden_and_reduced_motion_updates_do_not_replay_detail_cues(cx: &mut TestAppContext) {
+    let mut inspector = Inspector::open(cx);
+    inspector.step(cx, FixtureStep::Steady);
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-2", cx);
+        window.click(BROWSER, cx);
+        assert!(window.find(APP_CUE).visible());
+    });
+    cx.simulate_window_visibility_change(inspector.window, WindowVisibility::Hidden);
+    inspector.no_apps(cx);
+    cx.simulate_window_visibility_change(inspector.window, WindowVisibility::Visible);
+    inspector.draw(cx, |window, _| {
+        assert!(window.find("selected-app-missing").visible());
+        assert!(window.try_find(APP_MISSING_CUE).is_none());
+    });
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    inspector.step(cx, FixtureStep::Steady);
+    inspector.draw(cx, |window, cx| {
+        window.click(PROCESS, cx);
+        assert!(window.find("selected-process").visible());
+        assert!(window.try_find(IDENTITY_CUE).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn missing_app_message_does_not_replay_when_a_tab_is_reopened(cx: &mut TestAppContext) {
+    let mut inspector = Inspector::open(cx);
+    inspector.step(cx, FixtureStep::Steady);
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-4", cx);
+        window.click(BROWSER, cx);
+        window.press("cmd-1", cx);
+    });
+
+    inspector.no_apps(cx);
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-4", cx);
+        assert!(window.find("selected-app-missing").visible());
+        assert!(window.try_find(APP_MISSING_CUE).is_none());
+    });
+
+    inspector.step(cx, FixtureStep::Steady);
+    inspector.no_apps(cx);
+    inspector.draw(cx, |window, _| {
+        assert!(window.find("selected-app-missing").visible());
+        assert!(window.find(APP_MISSING_CUE).visible());
+    });
+    cx.executor().advance_clock(Duration::from_millis(100));
+    inspector.no_apps(cx);
+    cx.executor().advance_clock(Duration::from_millis(100));
+    inspector.draw(cx, |window, _| {
+        assert!(window.find("selected-app-missing").visible());
+        assert!(window.try_find(APP_MISSING_CUE).is_none());
+    });
+}

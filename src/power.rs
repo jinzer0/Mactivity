@@ -59,7 +59,7 @@ pub enum SensorAccess {
 }
 
 impl PowerSnapshot {
-    /// Arrows describe direction, never an allocation of watts. See each reading's own window.
+    /// Paths describe direction, never an allocation of watts. See each reading's own window.
     pub fn flow(&self) -> Flow {
         match self.status.supply {
             Measured(Supply::Adapter) => match self.battery.value {

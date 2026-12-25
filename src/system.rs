@@ -1258,8 +1258,9 @@ mod native {
                 Err(_) => Vec::new(),
             }),
         };
-        let cores = ticks
-            .chunks_exact(4)
+        let (records, _) = ticks.as_chunks::<4>();
+        let cores = records
+            .iter()
             .enumerate()
             .map(|(index, t)| CoreTicks {
                 id: CoreId(index as u32),
@@ -1419,10 +1420,11 @@ mod native {
                 volume(stat, is_data)
             })
             .collect();
-        if data_ok && !result.iter().any(|v| v.startup_data) {
-            if let Some(v) = volume(&data, true) {
-                result.push(v);
-            }
+        if data_ok
+            && !result.iter().any(|v| v.startup_data)
+            && let Some(v) = volume(&data, true)
+        {
+            result.push(v);
         }
         Ok(result)
     }
@@ -1621,39 +1623,38 @@ mod native {
                 // SAFETY: NULL store is permitted; Copy returns a retained property.
                 if let Some(global) =
                     Cf::owned(unsafe { SCDynamicStoreCopyValue(ptr::null(), key.0) })
+                    && let Some(name) = text(get(global.0, c"PrimaryInterface"))
                 {
-                    if let Some(name) = text(get(global.0, c"PrimaryInterface")) {
-                        defaults.insert(name);
-                    }
+                    defaults.insert(name);
                 }
             }
         }
         let mut underlying = BTreeMap::new();
         budget.check()?;
         // SAFETY: CopyAll returns a retained CFArray of borrowed SC interface refs.
-        if let Some(all) = Cf::owned(unsafe { SCNetworkInterfaceCopyAll() }) {
-            if unsafe { CFGetTypeID(all.0) == CFArrayGetTypeID() } {
-                let count = unsafe { CFArrayGetCount(all.0) }.min(128);
-                for index in 0..count {
+        if let Some(all) = Cf::owned(unsafe { SCNetworkInterfaceCopyAll() })
+            && unsafe { CFGetTypeID(all.0) == CFArrayGetTypeID() }
+        {
+            let count = unsafe { CFArrayGetCount(all.0) }.min(128);
+            for index in 0..count {
+                budget.check()?;
+                // SAFETY: array is live and index is in range. Get methods
+                // return borrowed references valid while all is live.
+                let root = unsafe { CFArrayGetValueAtIndex(all.0, index) };
+                let name = text(unsafe { SCNetworkInterfaceGetBSDName(root) });
+                let mut layer = root;
+                for _ in 0..8 {
                     budget.check()?;
-                    // SAFETY: array is live and index is in range. Get methods
-                    // return borrowed references valid while all is live.
-                    let root = unsafe { CFArrayGetValueAtIndex(all.0, index) };
-                    let name = text(unsafe { SCNetworkInterfaceGetBSDName(root) });
-                    let mut layer = root;
-                    for _ in 0..8 {
-                        budget.check()?;
-                        layer = unsafe { SCNetworkInterfaceGetInterface(layer) };
-                        if layer.is_null() {
-                            break;
-                        }
-                        let device = text(unsafe { SCNetworkInterfaceGetBSDName(layer) });
-                        if let (Some(name), Some(device)) = (&name, device) {
-                            if physical.contains(&device) {
-                                underlying.insert(name.clone(), device);
-                                break;
-                            }
-                        }
+                    layer = unsafe { SCNetworkInterfaceGetInterface(layer) };
+                    if layer.is_null() {
+                        break;
+                    }
+                    let device = text(unsafe { SCNetworkInterfaceGetBSDName(layer) });
+                    if let (Some(name), Some(device)) = (&name, device)
+                        && physical.contains(&device)
+                    {
+                        underlying.insert(name.clone(), device);
+                        break;
                     }
                 }
             }
@@ -1866,21 +1867,21 @@ mod native {
             budget.check()?;
             let value = property(entry, c"current-clock-frequency").and_then(|v| integer(v.0));
             let core_id = budget.call(|| property(entry, c"cpu-id").and_then(|p| integer(p.0)))?;
-            if let (Some(value), Some(core_id)) = (value, core_id) {
-                if let Ok(core_id) = u32::try_from(core_id) {
-                    cpu_channels += 1;
-                    sensors.push(RawSensor {
-                        scope: SensorScope::Core(CoreId(core_id)),
-                        kind: SensorKind::CurrentClock,
-                        unit: SensorUnit::Hertz,
-                        source: "IORegistry:AppleARMCPU:current-clock-frequency",
-                        window: Window::Point(Stamp {
-                            at: Instant::now(),
-                            ..stamp
-                        }),
-                        value: Observation::Measured(value as f64),
-                    });
-                }
+            if let (Some(value), Some(core_id)) = (value, core_id)
+                && let Ok(core_id) = u32::try_from(core_id)
+            {
+                cpu_channels += 1;
+                sensors.push(RawSensor {
+                    scope: SensorScope::Core(CoreId(core_id)),
+                    kind: SensorKind::CurrentClock,
+                    unit: SensorUnit::Hertz,
+                    source: "IORegistry:AppleARMCPU:current-clock-frequency",
+                    window: Window::Point(Stamp {
+                        at: Instant::now(),
+                        ..stamp
+                    }),
+                    value: Observation::Measured(value as f64),
+                });
             }
             Ok(())
         })?;
@@ -2056,8 +2057,9 @@ mod native {
                                 processors as usize * 6,
                             )
                         };
-                        let ticks = words
-                            .chunks_exact(6)
+                        let (records, _) = words.as_chunks::<6>();
+                        let ticks = records
+                            .iter()
                             .enumerate()
                             .filter_map(|(index, w)| {
                                 Some(ClockTicks {
@@ -2200,8 +2202,10 @@ mod additional_contracts {
                 SensorKind::CurrentClock,
                 2400.0,
             ));
-            let mut collector = SystemCollector::default();
-            collector.advanced_sensors = true;
+            let mut collector = SystemCollector {
+                advanced_sensors: true,
+                ..SystemCollector::default()
+            };
             tx.send(collector.observe(&raw, cancel).map(|s| {
                 let group = s
                     .sensors

@@ -1,11 +1,19 @@
+mod core_motion;
 mod detail;
+mod history;
+mod insight;
+mod leaders;
+mod metric_motion;
+pub(crate) mod mini;
 mod network;
 mod overview;
+mod power_flow;
 mod settings;
 mod storage;
 mod visual;
 
-use crate::dashboard_model::{ClockError, DashboardSample, Resource, Tab, WindowState};
+use crate::dashboard_model::{ClockError, DashboardSample, Resource, RingBand, Tab, WindowState};
+use core_motion::{CoreMotion, fraction};
 use gpui_kit::component::{
     Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -16,12 +24,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use mactivity::metrics::{Missing, Observation, PowerPoint};
 #[cfg(all(test, debug_assertions))]
 use mactivity::sampling::Activity;
 use mactivity::{apps::Owner, sampling::SampleInterval};
-pub(crate) use settings::ShowSettings;
+use metric_motion::{MetricMotion, MetricTransition, RecoveryFade, progress};
+pub(crate) use settings::{ConsentChange, ConsentSettings, MenuChange, MenuSettings, ShowSettings};
 use settings::{SettingsEvent, SettingsPanel, SettingsPresentation, interval_label};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use visual::{Metrics, hint, title};
 
 gpui_kit::actions!(
@@ -43,24 +57,41 @@ gpui_kit::actions!(
 pub(crate) enum DashboardEvent {
     AdvancedSensors(bool),
     IntervalChanged(SampleInterval),
+    MenuChanged(MenuChange),
+    ConsentChanged(ConsentChange),
+    SettingsOpened,
     #[cfg(all(test, debug_assertions))]
     ActivityChanged(Activity),
 }
 
 pub(crate) struct DashboardView {
     focus: FocusHandle,
+    history: history::History,
     inspector: FocusHandle,
     search: [Entity<InputState>; 3],
     _search_events: [Subscription; 3],
     rows: BTreeMap<Owner, FocusHandle>,
     latest: Option<Arc<Result<DashboardSample, ClockError>>>,
+    core_motion: CoreMotion,
+    rings: [MetricTransition; 3],
+    power_recovery: RecoveryFade,
+    selected_bars: [MetricTransition; 3],
+    detail_feedback: detail::DetailFeedback,
+    route_feedback: network::RouteFeedback,
+    window_visible: bool,
+    tab_entered_at: Option<Instant>,
+    _motion_preferences: Subscription,
+    _motion_visibility: Subscription,
     state: WindowState,
+    leaders_expanded: bool,
     scroll: ScrollHandle,
     app_scroll: ScrollHandle,
     advanced: bool,
     settings: SettingsPanel,
     interval: SampleInterval,
     save_failed: bool,
+    menu: Option<MenuSettings>,
+    consent: Option<ConsentSettings>,
     #[cfg(all(test, debug_assertions))]
     activity: Activity,
 }
@@ -69,7 +100,14 @@ impl EventEmitter<DashboardEvent> for DashboardView {}
 
 impl DashboardView {
     pub(crate) fn clear_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.history.clear();
+        self.update_detail_feedback(None, cx);
+        self.route_feedback.clear();
         self.latest = None;
+        self.core_motion = CoreMotion::default();
+        self.rings = Default::default();
+        self.power_recovery = RecoveryFade::default();
+        self.selected_bars = Default::default();
         cx.notify();
     }
 
@@ -112,21 +150,102 @@ impl DashboardView {
         });
         Self {
             focus,
+            history: history::History::new(cx),
             inspector: cx.focus_handle().tab_stop(true),
             search,
             _search_events: search_events,
             rows: BTreeMap::new(),
             latest: None,
+            core_motion: CoreMotion::default(),
+            rings: Default::default(),
+            power_recovery: RecoveryFade::default(),
+            selected_bars: Default::default(),
+            detail_feedback: Default::default(),
+            route_feedback: Default::default(),
+            window_visible: window.is_visible(),
+            tab_entered_at: None,
+            _motion_preferences: cx.observe_window_activation(window, |this, _, cx| {
+                gpui_kit::base::apply_system_reduce_motion(cx);
+                if cx.reduce_motion() {
+                    this.detail_feedback.clear_cue();
+                    this.route_feedback.cancel();
+                }
+            }),
+            _motion_visibility: cx.observe_window_visibility(
+                window,
+                |this, visibility, window, _| {
+                    this.window_visible = visibility.is_visible();
+                    this.detail_feedback.clear_cue();
+                    this.route_feedback.cancel();
+                    if this.window_visible {
+                        window.refresh();
+                    }
+                },
+            ),
             state: WindowState::default(),
+            leaders_expanded: false,
             scroll: ScrollHandle::new(),
             app_scroll: ScrollHandle::new(),
             advanced: false,
             settings: SettingsPanel::new(cx),
             interval,
             save_failed: false,
+            menu: None,
+            consent: None,
             #[cfg(all(test, debug_assertions))]
             activity: Activity::Foreground,
         }
+    }
+
+    pub(crate) fn with_advanced(mut self, enabled: bool) -> Self {
+        self.advanced = enabled;
+        self
+    }
+
+    pub(crate) fn share_browsing_with(&mut self, session: &WindowState) {
+        self.state.share_browsing_with(session);
+    }
+
+    pub(crate) fn report_menu(&mut self, menu: MenuSettings, cx: &mut Context<Self>) {
+        if self.menu != Some(menu) {
+            self.menu = Some(menu);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn report_consent(&mut self, consent: ConsentSettings, cx: &mut Context<Self>) {
+        if self.consent != Some(consent) {
+            self.consent = Some(consent);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.is_open() {
+            self.settings.open(self.interval, window, cx);
+            self.detail_feedback.clear_cue();
+            self.route_feedback.cancel();
+            cx.emit(DashboardEvent::SettingsOpened);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.close(&self.focus, window, cx);
+        self.history.clear();
+        self.switch_to(Tab::Dashboard, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_mini_leader(
+        &mut self,
+        resource: Resource,
+        owner: Owner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.close(&self.focus, window, cx);
+        self.navigate_to_owner(resource, owner, window, cx);
     }
 
     pub(crate) fn update_snapshot(
@@ -142,6 +261,7 @@ impl DashboardView {
             return;
         }
         if let Ok(sample) = update.as_ref() {
+            self.history.observe(sample.stamp());
             self.state.apply(sample);
             if sample.apps_reason().is_none() {
                 self.rows.retain(|owner, _| {
@@ -157,8 +277,97 @@ impl DashboardView {
                 }
             }
         }
+        let sample = update.as_ref().as_ref().ok();
+        let duration = if self.allows_motion(cx) {
+            self.interval
+                .duration()
+                .mul_f32(0.75)
+                .min(Duration::from_millis(180))
+        } else {
+            Duration::ZERO
+        };
+        let now = cx.background_executor().now();
+        self.core_motion.update(sample, now, duration);
+        self.update_metric_motion(sample, now, duration);
+        if self.window_visible {
+            self.update_detail_feedback(sample, cx);
+        }
+        let animate_route =
+            self.state.tab() == Tab::Network && self.window_visible && self.allows_motion(cx);
+        self.route_feedback.update(sample, now, animate_route);
         self.latest = Some(update);
         cx.notify();
+    }
+
+    fn allows_motion(&self, cx: &App) -> bool {
+        !cx.reduce_motion() && !self.settings.is_open()
+    }
+
+    fn update_metric_motion(
+        &mut self,
+        sample: Option<&DashboardSample>,
+        now: Instant,
+        duration: Duration,
+    ) {
+        if self.sample().map(|last| last.stamp().epoch) != sample.map(|next| next.stamp().epoch) {
+            self.rings = Default::default();
+            self.power_recovery = RecoveryFade::default();
+            self.selected_bars = Default::default();
+        }
+        let power_measured = sample
+            .and_then(DashboardSample::power)
+            .is_some_and(|power| {
+                matches!(
+                    power.simultaneous(PowerPoint::WholeMacConsumption).value,
+                    Observation::Measured(value) if value.is_finite()
+                )
+            });
+        self.power_recovery
+            .update(power_measured, now, !duration.is_zero());
+        for resource in Resource::ALL {
+            let index = resource_index(resource);
+            let ring = sample
+                .map(|sample| sample.ring(resource))
+                .filter(|ring| ring.band() != RingBand::Unavailable);
+            let bar = sample
+                .filter(|sample| sample.apps_reason().is_none())
+                .and_then(|sample| sample.app(self.state.selected_app(resource)?))
+                .map(|app| app.activity().percent(resource));
+            self.rings[index].update(
+                ring.map_or(Observation::Missing(Missing::Pending), |ring| ring.value()),
+                now,
+                duration,
+            );
+            self.selected_bars[index].update(
+                bar.unwrap_or(Observation::Missing(Missing::Pending)),
+                now,
+                duration,
+            );
+        }
+    }
+
+    fn ring_motion(&self, resource: Resource, now: Instant, cx: &App) -> MetricMotion {
+        if self.allows_motion(cx) {
+            self.rings[resource_index(resource)].at(now)
+        } else {
+            MetricMotion::default()
+        }
+    }
+
+    fn power_recovery(&self, now: Instant, cx: &App) -> Option<f32> {
+        self.allows_motion(cx)
+            .then(|| self.power_recovery.opacity(now))
+            .flatten()
+    }
+
+    fn selected_bar_at(&self, resource: Resource, value: f64, now: Instant) -> (f32, bool) {
+        let motion = self.selected_bars[resource_index(resource)].at(now);
+        let target = fraction(value);
+        let displayed = motion.arc.unwrap_or(target);
+        (
+            displayed,
+            motion.moving && (displayed - target).abs() > f32::EPSILON,
+        )
     }
 
     // Retained for the frozen event-deduplication test, never a scheduling input.
@@ -199,12 +408,17 @@ impl DashboardView {
                 cx.emit(DashboardEvent::IntervalChanged(*interval));
             }
             SettingsEvent::Dismiss => self.settings.close(&self.focus, window, cx),
+            SettingsEvent::Menu(change) => {
+                cx.emit(DashboardEvent::MenuChanged(*change));
+            }
+            SettingsEvent::Consent(change) => cx.emit(DashboardEvent::ConsentChanged(*change)),
         }
         cx.notify();
     }
 
     pub(crate) fn bind_keys(cx: &mut App) {
         SettingsPanel::bind_keys(cx);
+        history::History::bind_keys(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-,", ShowSettings, Some("MactivityDashboard")),
             KeyBinding::new("cmd-1", ShowDashboard, Some("MactivityDashboard")),
@@ -250,12 +464,45 @@ impl DashboardView {
 
     fn switch_to(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.settings.is_open() && tab != self.state.tab() {
+            self.history.clear();
             self.state.set_tab(tab);
+            self.tab_entered_at = self
+                .allows_motion(cx)
+                .then(|| cx.background_executor().now());
+            self.detail_feedback.clear_cue();
+            self.route_feedback.cancel();
             self.scroll.set_offset(Point::default());
             self.app_scroll.set_offset(Point::default());
             self.focus.focus(window, cx);
             cx.notify();
         }
+    }
+
+    /// Open the captured app identity, even if a newer sample no longer contains it.
+    pub(crate) fn navigate_to_owner(
+        &mut self,
+        resource: Resource,
+        owner: Owner,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.is_open() {
+            return;
+        }
+        self.switch_to(resource_tab(resource), window, cx);
+        self.history.clear();
+        let search = self.search_for(resource);
+        if self
+            .sample()
+            .and_then(|sample| sample.app(&owner))
+            .is_some_and(|app| !app.matches(&search.read(cx).value()))
+        {
+            search.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if let Some(index) = self.visible_owners(cx).iter().position(|row| row == &owner) {
+            self.app_scroll.scroll_to_item(index);
+        }
+        self.select_row(owner, true, window, cx);
     }
 
     fn select_row(
@@ -266,7 +513,23 @@ impl DashboardView {
         cx: &mut Context<Self>,
     ) {
         if let Some(resource) = self.resource() {
+            let changed = self.state.selected_app(resource) != Some(&owner);
+            if changed {
+                let now = cx.background_executor().now();
+                let reading = self
+                    .sample()
+                    .and_then(|sample| sample.app(&owner))
+                    .map_or(Observation::Missing(Missing::Pending), |app| {
+                        app.activity().percent(resource)
+                    });
+                let bar = &mut self.selected_bars[resource_index(resource)];
+                *bar = MetricTransition::default();
+                bar.update(reading, now, Duration::ZERO);
+            }
             self.state.select_app(resource, owner.clone());
+            if changed {
+                self.detail_app_selected(resource, window, cx);
+            }
             if inspect {
                 self.inspector.focus(window, cx);
             } else {
@@ -310,15 +573,25 @@ impl DashboardView {
 impl Render for DashboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.state.tab();
-        let metrics = Metrics::new(window, cx);
+        let metrics = Metrics::new(window, cx).with_motion(window, cx, self);
         let narrow = metrics.stacked(window);
         let page = match (tab, self.sample()) {
             (Tab::Dashboard, sample) => self
                 .overview(sample, narrow, metrics, cx)
                 .into_any_element(),
-            (Tab::Battery, sample) => overview::battery(sample, narrow, metrics).into_any_element(),
-            (Tab::Network, sample) => network::page(sample, metrics).into_any_element(),
-            (Tab::Storage, sample) => storage::page(sample, metrics).into_any_element(),
+            (Tab::Battery, sample) => {
+                overview::battery(sample, narrow, metrics, self.allows_motion(cx))
+                    .into_any_element()
+            }
+            (Tab::Network, sample) => {
+                let feedback = (window.is_visible() && self.allows_motion(cx))
+                    .then(|| self.route_feedback.at(cx.background_executor().now()))
+                    .flatten();
+                network::page(sample, metrics, feedback).into_any_element()
+            }
+            (Tab::Storage, sample) => {
+                storage::page(sample, metrics, self.allows_motion(cx)).into_any_element()
+            }
             (_, sample) => self
                 .resource_page(
                     self.resource().expect("three resource tabs"),
@@ -408,7 +681,9 @@ impl Render for DashboardView {
         };
         let cadence = interval_label(self.interval);
         let settings = self.settings.render(
-            SettingsPresentation::new(metrics, self.interval, self.save_failed),
+            SettingsPresentation::new(metrics, self.interval, self.save_failed)
+                .with_menu(self.menu)
+                .with_consent(self.consent),
             cx.listener(Self::settings_event),
         );
         let header = h_flex()
@@ -440,14 +715,37 @@ impl Render for DashboardView {
                     .test_support(),
             );
         }
-        content = content.child(page);
+        let tab_progress = self
+            .tab_entered_at
+            .filter(|_| self.allows_motion(cx) && window.is_visible())
+            .and_then(|start| {
+                progress(
+                    start,
+                    cx.background_executor().now(),
+                    Duration::from_millis(130),
+                )
+            });
+        content = content.child(
+            div()
+                .relative()
+                .child(page)
+                .when_some(tab_progress, |body, t| {
+                    body.opacity(1. - 0.24 * (1. - t).powi(2)).child(
+                        canvas(
+                            |_, window, _| window.request_animation_frame(),
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                }),
+        );
         h_flex()
             .id("dashboard-view")
             .track_focus(&self.focus)
             .key_context("MactivityDashboard")
             .on_action(cx.listener(|this, _: &ShowSettings, window, cx| {
-                this.settings.open(this.interval, window, cx);
-                cx.notify();
+                this.open_settings(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowDashboard, win, cx| {
                 this.switch_to(Tab::Dashboard, win, cx)
@@ -466,6 +764,7 @@ impl Render for DashboardView {
             )
             .on_action(cx.listener(|this, _: &FindApp, win, cx| {
                 if !this.settings.is_open()
+                    && !this.history.is_open()
                     && let Some(resource) = this.resource()
                     && this.sample().is_some()
                 {
@@ -562,7 +861,7 @@ mod tests {
     use std::time::{Duration, Instant};
     use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-    fn open(
+    pub(super) fn open(
         cx: &mut TestAppContext,
     ) -> (
         AnyWindowHandle,
@@ -590,7 +889,7 @@ mod tests {
         (window, view, fixture, Instant::now())
     }
 
-    fn publish(
+    pub(super) fn publish(
         cx: &mut TestAppContext,
         view: &Entity<DashboardView>,
         fixture: &mut FixtureStream,
@@ -598,6 +897,44 @@ mod tests {
     ) {
         let result = Arc::new(fixture.sample(Stamp { at, epoch: 1 }));
         cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+    }
+
+    #[gpui_kit::test]
+    fn selected_app_fill_eases_while_the_new_row_value_is_already_visible(cx: &mut TestAppContext) {
+        const BROWSER: &str = "app-row:/Fixture/Browser.app";
+        let (window, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        let fill = |cx: &mut TestAppContext, expected_value| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window
+                        .find(BROWSER)
+                        .label()
+                        .unwrap()
+                        .contains(expected_value)
+                );
+                window.find("selected-app-fill").bounds().size.width
+                    / window.find("selected-app-bar").bounds().size.width
+            })
+            .unwrap()
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-2", cx);
+            window.click(BROWSER, cx);
+        })
+        .unwrap();
+        let before = fill(cx, "24%");
+        assert!((before - 0.24).abs() < 0.01);
+        fixture.set_next(FixtureStep::RankCrossover);
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        assert_eq!(fill(cx, "6%"), before);
+        cx.executor().advance_clock(Duration::from_millis(90));
+        let middle = fill(cx, "6%");
+        assert!((0.07..before).contains(&middle), "{middle}");
+        cx.executor().advance_clock(Duration::from_millis(100));
+        assert!((fill(cx, "6%") - 0.06).abs() < 0.01);
     }
 
     fn rank_crossover_at(cx: &mut TestAppContext, width: f32, height: f32) {
@@ -827,6 +1164,75 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn core_fill_retargets_from_its_visible_height_and_honors_reduced_motion(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, view, mut fixture, at) = open(cx);
+        let meter = |cx: &mut TestAppContext, expected| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let track = window.find("core-meter-0");
+                assert_eq!(track.label(), Some(expected));
+                window.try_find("core-fill-0").map(|fill| {
+                    assert_eq!(fill.bounds().bottom(), track.bounds().bottom());
+                    fill.bounds().size.height / track.bounds().size.height
+                })
+            })
+            .unwrap()
+        };
+        fixture.set_next(FixtureStep::Rings(Some(60)));
+        publish(cx, &view, &mut fixture, at);
+        let start = meter(cx, "P1 · 60%").unwrap();
+        fixture.set_next(FixtureStep::Rings(Some(20)));
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        assert_eq!(
+            meter(cx, "P1 · 20%"),
+            Some(start),
+            "fill jumped to the new reading"
+        );
+        cx.executor().advance_clock(Duration::from_millis(70));
+        let middle = meter(cx, "P1 · 20%").unwrap();
+        assert!(
+            (0.2..start).contains(&middle),
+            "expected an intermediate height, got {middle}"
+        );
+        fixture.set_next(FixtureStep::Rings(Some(50)));
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(2));
+        assert_eq!(meter(cx, "P1 · 50%"), Some(middle), "retarget jumped");
+        cx.executor().advance_clock(Duration::from_millis(250));
+        assert!((meter(cx, "P1 · 50%").unwrap() - 0.5).abs() < 0.01);
+        fixture.set_next(FixtureStep::Rings(None));
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(3));
+        assert_eq!(meter(cx, "P1 · — · 측정할 수 없음"), None);
+        fixture.set_next(FixtureStep::Rings(Some(10)));
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(4));
+        assert!((meter(cx, "P1 · 10%").unwrap() - 0.1).abs() < 0.02);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        fixture.set_next(FixtureStep::Rings(Some(60)));
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(5));
+        assert!((meter(cx, "P1 · 60%").unwrap() - 0.6).abs() < 0.01);
+    }
+
+    #[gpui_kit::test]
+    fn dashboard_shows_supply_direction_even_with_motion_disabled(cx: &mut TestAppContext) {
+        let (window, view, mut fixture, at) = open(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        publish(cx, &view, &mut fixture, at);
+        let direction = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let direction = window.find("power-overview-direction");
+                assert!(direction.visible());
+                direction.label().unwrap().to_owned()
+            })
+            .unwrap()
+        };
+        assert!(direction(cx).contains("어댑터 → Mac · 어댑터 → 배터리"));
+        cx.update(|cx| view.update(cx, |view, cx| view.clear_snapshot(cx)));
+        assert!(direction(cx).contains("공급 방향 확인 중"));
     }
 
     #[gpui_kit::test]
@@ -1606,6 +2012,53 @@ mod tests {
                     assert_eq!(rate.value(), Some(expected));
                 }
             }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn changed_network_route_highlights_the_new_name_without_borrowing_its_chart_history(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-6", cx);
+            assert_eq!(
+                window.find("network-default-interface").value(),
+                Some("fixture-en0")
+            );
+            assert!(window.try_find("network-route-highlight").is_none());
+        })
+        .unwrap();
+
+        fixture.set_next(FixtureStep::NetworkRouteChanged);
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(2));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let route = window.find("network-default-interface");
+            assert_eq!(route.value(), Some("fixture-en1"));
+            let marker = window.find("network-route-highlight").bounds();
+            assert!(marker.left() >= route.bounds().left());
+            assert!(marker.right() <= route.bounds().right());
+            assert!(marker.size.width < route.bounds().size.width);
+            assert!(window.try_find("transfer-fixture-en0").is_none());
+            let channels = window.within("transfer-fixture-en1").find_all("trace");
+            assert_eq!(channels.len(), 2);
+            assert!(channels.iter().all(|trace| {
+                trace
+                    .label()
+                    .is_some_and(|text| text.contains("· 1개 측정점 ·"))
+            }));
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(3));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("network-route-highlight").is_none());
         })
         .unwrap();
     }

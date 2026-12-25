@@ -1,8 +1,11 @@
-//! Only the selected sample interval crosses this persistence boundary.
+//! Local persistence for the sample interval and optional diagnosis history.
+pub(crate) mod diagnosis;
+
 use mactivity::sampling::SampleInterval;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -84,12 +87,14 @@ impl IntervalPreferences {
         let worker = thread::Builder::new()
             .name("mactivity-preferences".into())
             .spawn(move || {
-                let result = (|| {
+                let result = 'write: {
                     #[cfg(all(test, debug_assertions))]
-                    if let Some(probe) = &probe {
-                        // Gate before draining; releasing it must expose only
-                        // the final pending choice to the real write boundary.
-                        probe.writer_gate.recv().map_err(io::Error::other)?;
+                    // Gate before draining; releasing it must expose only
+                    // the final pending choice to the real write boundary.
+                    if let Some(probe) = &probe
+                        && let Err(error) = probe.writer_gate.recv()
+                    {
+                        break 'write Err(io::Error::other(error));
                     }
                     let mut latest_result = Ok(());
                     while let Ok(mut interval) = pending.recv() {
@@ -111,11 +116,10 @@ impl IntervalPreferences {
                             }
                         }
                         #[cfg(all(test, debug_assertions))]
-                        if let Some(probe) = &probe {
-                            probe
-                                .write_attempts
-                                .send(interval.as_millis())
-                                .map_err(io::Error::other)?;
+                        if let Some(probe) = &probe
+                            && let Err(error) = probe.write_attempts.send(interval.as_millis())
+                        {
+                            break 'write Err(io::Error::other(error));
                         }
                         let result = replace(&path, interval);
                         latest_result = match &result {
@@ -124,12 +128,10 @@ impl IntervalPreferences {
                         };
                         notify(interval, result);
                     }
-                    latest_result
-                })();
+                    break 'write latest_result;
+                };
                 // A timed-out shutdown may already have dropped its receiver.
-                if finished.send(result).is_err() {
-                    return;
-                }
+                drop(finished.send(result));
             })?;
         Ok(Self {
             requests: Some(requests),
@@ -186,6 +188,16 @@ impl Drop for IntervalPreferences {
 
 fn replace(path: &Path, interval: SampleInterval) -> io::Result<()> {
     static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    let staging = format!(".interval-ms-{}-{sequence}.tmp", std::process::id());
+    replace_contents(
+        path,
+        interval.as_millis().to_string().as_bytes(),
+        (&staging, 0o666),
+    )
+}
+
+fn replace_contents(path: &Path, contents: &[u8], (staging, mode): (&str, u32)) -> io::Result<()> {
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -193,17 +205,14 @@ fn replace(path: &Path, interval: SampleInterval) -> io::Result<()> {
             io::Error::new(io::ErrorKind::InvalidInput, "missing preference directory")
         })?;
     fs::create_dir_all(directory)?;
-    let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-    let temporary = directory.join(format!(
-        ".interval-ms-{}-{sequence}.tmp",
-        std::process::id()
-    ));
+    let temporary = directory.join(staging);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(mode)
         .open(&temporary)?;
     let result = (|| {
-        write!(file, "{}", interval.as_millis())?;
+        file.write_all(contents)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)

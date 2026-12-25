@@ -66,6 +66,9 @@ impl LiveSession {
         drop(notification);
     }
     pub fn wake(&self) {
+        self.restart(|_| {});
+    }
+    fn restart(&self, configure: impl FnOnce(&mut super::SessionOptions)) {
         let notification;
         {
             let control = self.0.lock();
@@ -77,7 +80,9 @@ impl LiveSession {
                 state.epoch.wrapping_add(1)
             };
             notification = self.0.mailbox.reset(epoch);
+            self.refresh_store();
             let mut state = self.0.mailbox.lock();
+            configure(&mut state.options);
             state.sleeping = false;
             if let Some(worker) = &control.worker {
                 worker.wake();
@@ -91,7 +96,24 @@ impl LiveSession {
     }
     #[cfg(debug_assertions)]
     pub fn set_fixture_step(&self, step: crate::fixtures::FixtureStep) {
-        self.0.mailbox.lock().options.step = Some(step);
+        let mut state = self.0.mailbox.lock();
+        state.options.step = Some(step);
+        state.options.sustained = false;
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn is_cpu40(&self) -> bool {
+        self.0.mailbox.lock().options.cpu40
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn sustained_example(&self) {
+        if self.is_cpu40() {
+            // Use the worker's own epoch so old queries and sample IDs cannot
+            // alias the new timeline, which begins 32 seconds in the past.
+            self.restart(|options| {
+                options.step = None;
+                options.sustained = true;
+            });
+        }
     }
     pub fn cancel(&self) {
         let notification;

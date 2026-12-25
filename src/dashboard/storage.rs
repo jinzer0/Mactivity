@@ -15,8 +15,9 @@ use mactivity::{
     metrics::{Missing, Observation, Unit},
     system::{TransferScope, Volume},
 };
+use std::time::{Duration, Instant};
 
-pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics) -> Div {
+pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, allows_motion: bool) -> Div {
     let mut volumes = section(m, "볼륨 여유 공간");
     let mut devices = section(m, "물리 장치 I/O");
     match system(sample) {
@@ -63,10 +64,17 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics) -> Div {
             "같은 컨테이너를 공유하는 볼륨은 합산하지 않습니다.",
         )))
         .child(devices)
-        .child(LogicalIo::new(sample, m))
+        .child(LogicalIo::new(sample, m, allows_motion))
 }
 
 const DIRECTIONS: [(&str, &str); 2] = [("logical-read", "읽기"), ("logical-write", "쓰기")];
+const SELECTION_TINT: Duration = Duration::from_millis(180);
+
+struct Selection {
+    owner: Option<Owner>,
+    tint_at: Option<Instant>,
+    _visibility: Subscription,
+}
 
 struct ProcessIo {
     id: String,
@@ -86,13 +94,15 @@ struct AppIo {
 struct LogicalIo {
     metrics: Metrics,
     apps: Result<Vec<AppIo>, Missing>,
+    allows_motion: bool,
 }
 
 impl LogicalIo {
-    fn new(sample: Option<&DashboardSample>, metrics: Metrics) -> Self {
+    fn new(sample: Option<&DashboardSample>, metrics: Metrics, allows_motion: bool) -> Self {
         Self {
             metrics,
             apps: sample.ok_or(Missing::Pending).and_then(Self::project),
+            allows_motion,
         }
     }
 
@@ -168,7 +178,43 @@ impl StatefulInteractiveElement for ButtonSelection<'_> {}
 impl RenderOnce for LogicalIo {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let m = self.metrics;
-        let selected = window.use_keyed_state("storage-owner", cx, |_, _| None::<Owner>);
+        let selected = window.use_keyed_state("storage-owner", cx, |window, cx| Selection {
+            owner: None,
+            tint_at: None,
+            _visibility: cx.observe_window_visibility(
+                window,
+                |selection: &mut Selection, visibility, _, _| {
+                    if !visibility.is_visible() {
+                        selection.tint_at = None;
+                    }
+                },
+            ),
+        });
+        let selection = selected.read(cx);
+        let owner = selection.owner.clone();
+        let tint_at = selection.tint_at;
+        let allows_motion = self.allows_motion && window.is_visible();
+        let mut tint = None;
+        if let Some(start) = tint_at {
+            if allows_motion
+                && self
+                    .apps
+                    .as_ref()
+                    .is_ok_and(|apps| apps.iter().any(|app| owner.as_ref() == Some(&app.owner)))
+            {
+                let elapsed = cx
+                    .background_executor()
+                    .now()
+                    .saturating_duration_since(start);
+                if elapsed < SELECTION_TINT {
+                    let remaining = 1. - elapsed.as_secs_f32() / SELECTION_TINT.as_secs_f32();
+                    tint = Some(m.trace(Resource::Cpu).opacity(0.14 * remaining * remaining));
+                }
+            }
+            if tint.is_none() {
+                selected.update(cx, |selection, _| selection.tint_at = None);
+            }
+        }
         let body = section(m, "앱별 논리 I/O").child(hint(
             m,
             "프로세스가 요청한 읽기·쓰기입니다. 물리 장치 전송량 및 저장 용량과는 별개입니다.",
@@ -178,12 +224,11 @@ impl RenderOnce for LogicalIo {
             Ok(apps) => apps,
             Err(reason) => return body.child(hint(m, missing(reason))),
         };
-        let owner = selected.read(cx).clone();
         let mut inspector = None;
-        let rows = apps.into_iter().map(|app| {
+        let rows = apps.into_iter().map(|mut app| {
             let active = owner.as_ref() == Some(&app.owner);
             if active {
-                inspector = Some(process_inspector(m, app.name.clone(), app.processes));
+                inspector = Some(process_inspector(m, &mut app, tint));
             }
             let id = match &app.owner {
                 Owner::App(path) => format!("storage-app:{}", path.display()),
@@ -213,10 +258,12 @@ impl RenderOnce for LogicalIo {
                                 .map(|(direction, values)| comparison_bar(m, direction, values)),
                         ),
                 )
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     state.update(cx, |selected, cx| {
-                        if selected.as_ref() != Some(&app.owner) {
-                            *selected = Some(app.owner.clone());
+                        if selected.owner.as_ref() != Some(&app.owner) {
+                            selected.owner = Some(app.owner.clone());
+                            selected.tint_at = (allows_motion && window.is_visible())
+                                .then(|| cx.background_executor().now());
                             cx.notify();
                         }
                     });
@@ -291,16 +338,35 @@ fn comparison_bar(
         )
 }
 
-fn process_inspector(m: Metrics, name: SharedString, processes: Vec<ProcessIo>) -> Div {
+fn process_inspector(m: Metrics, app: &mut AppIo, tint: Option<Hsla>) -> Div {
+    let processes = std::mem::take(&mut app.processes);
+    let name = heading(app.name.clone())
+        .truncate()
+        .id("storage-detail-name")
+        .test_support()
+        .when_some(tint, |name, tint| {
+            name.relative().rounded_sm().bg(tint).child(
+                canvas(
+                    |bounds, window, _| {
+                        if window.is_visible() && window.content_mask().bounds.intersects(&bounds) {
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+        });
     section(m, "프로세스별 논리 I/O")
         .min_w_0()
         .flex_1()
-        .child(heading(name.clone()).truncate())
+        .child(name)
         .child(
             v_flex()
                 .id("storage-process-inspector")
                 .role(Role::Group)
-                .aria_label(name)
+                .aria_label(app.name.clone())
                 .test_support()
                 .min_h_0()
                 .max_h(COLLECTION_HEIGHT)
@@ -350,4 +416,138 @@ fn volume(m: Metrics, v: &Volume, startup: bool) -> impl IntoElement {
             .test_support(),
     )
     .id(format!("storage-volume-{}", v.id.0))
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::super::{DashboardView, visual::Metrics};
+    use crate::{
+        dashboard_model::Resource,
+        fixtures::{FixtureKind, FixtureStream},
+    };
+    use gpui_kit::{
+        AppContext, Bounds, ScrollDelta, TestAppContext, WindowBounds, WindowOptions,
+        WindowVisibility, point, px, size, test::TestWindowExt,
+    };
+    use mactivity::metrics::Stamp;
+    use std::{sync::Arc, time::Duration};
+
+    #[gpui_kit::test]
+    fn logical_io_tint_only_starts_for_a_different_app_selection(cx: &mut TestAppContext) {
+        const BROWSER: &str = "storage-app:/Fixture/Browser.app";
+        const EDITOR: &str = "storage-app:/Fixture/Editor.app";
+        let (handle, view) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            DashboardView::bind_keys(cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1100.), px(900.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| DashboardView::new(window, cx)),
+            )
+            .unwrap()
+        });
+        let clock = cx.executor();
+        let mut fixture = FixtureStream::new(FixtureKind::Cpu40);
+        let mut publish = |cx: &TestAppContext| {
+            let result = fixture.sample(Stamp {
+                at: clock.now(),
+                epoch: 1,
+            });
+            cx.update(|cx| view.update(cx, |v, cx| v.update_snapshot(Arc::new(result), cx)));
+        };
+        publish(cx);
+        let tint_alpha = |cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let title = window.try_find("storage-detail-name")?;
+                let bounds = title.bounds().scale(window.scale_factor());
+                let accent = Metrics::new(window, cx).trace(Resource::Cpu);
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.bounds.intersects(&bounds))
+                    .filter_map(|quad| quad.background.as_solid())
+                    .find(|color| color.a > 0. && color.alpha(1.) == accent.alpha(1.))
+                    .map(|color| color.a / accent.a)
+            })
+            .unwrap()
+        };
+        let click = |cx: &mut TestAppContext, id| {
+            cx.update_window(handle, |_, window, cx| window.click(id, cx))
+                .unwrap();
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-7", cx);
+            window.scroll(
+                "view-title",
+                ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+                cx,
+            );
+        })
+        .unwrap();
+        clock.advance_clock(Duration::from_millis(180));
+        assert_eq!(tint_alpha(cx), None);
+        click(cx, BROWSER);
+        assert_eq!(
+            tint_alpha(cx),
+            Some(0.14),
+            "first selection must tint the name"
+        );
+
+        clock.advance_clock(Duration::from_millis(90));
+        publish(cx);
+        click(cx, BROWSER);
+        assert_eq!(
+            tint_alpha(cx),
+            Some(0.035),
+            "a sample and a same-app click must not restart the tint"
+        );
+        clock.advance_clock(Duration::from_millis(90));
+        publish(cx);
+        click(cx, BROWSER);
+        assert_eq!(tint_alpha(cx), None, "an expired tint must not replay");
+        click(cx, EDITOR);
+        assert_eq!(tint_alpha(cx), Some(0.14), "a different app must tint once");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-,", cx);
+            assert!(window.find("interval-settings").visible());
+            window.press("escape", cx);
+            assert!(window.try_find("interval-settings").is_none());
+        })
+        .unwrap();
+        assert_eq!(
+            tint_alpha(cx),
+            None,
+            "dismissed Settings must not replay the tint"
+        );
+
+        click(cx, BROWSER);
+        assert_eq!(tint_alpha(cx), Some(0.14));
+        cx.simulate_window_visibility_change(handle, WindowVisibility::Hidden);
+        cx.simulate_window_visibility_change(handle, WindowVisibility::Visible);
+        assert_eq!(
+            tint_alpha(cx),
+            None,
+            "a newly visible window must not replay the tint"
+        );
+
+        cx.update(|cx| cx.set_reduce_motion(true));
+        click(cx, EDITOR);
+        assert_eq!(tint_alpha(cx), None, "Reduce Motion must suppress the tint");
+        cx.update(|cx| cx.set_reduce_motion(false));
+        assert_eq!(
+            tint_alpha(cx),
+            None,
+            "enabling motion must not replay a selection"
+        );
+    }
 }

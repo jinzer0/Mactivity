@@ -5,10 +5,11 @@ pub mod dashboard_model;
 pub mod fixtures;
 mod live;
 mod preferences;
+mod runtime;
 #[cfg(not(debug_assertions))]
 mod updater;
 
-use dashboard::{DashboardEvent, DashboardView};
+use dashboard::DashboardView;
 use gpui_kit::component::Theme;
 #[cfg(debug_assertions)]
 use gpui_kit::component::{
@@ -17,14 +18,17 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::*;
-use live::{LiveBinding, LiveFeed};
+use live::LiveFeed;
 use mactivity::sampling::SampleInterval;
-use preferences::IntervalPreferences;
-use std::{cell::Cell, io, path::PathBuf, process::ExitCode, rc::Rc, sync::mpsc, time::Duration};
+use runtime::MonitorSession;
+use std::{cell::Cell, io, path::PathBuf, process::ExitCode, rc::Rc};
 
-gpui_kit::actions!(mactivity, [ReturnToApps, Quit, CheckForUpdates]);
+gpui_kit::actions!(mactivity, [ReturnToApps, Quit, CheckForUpdates, ToggleMini]);
 #[cfg(debug_assertions)]
-gpui_kit::actions!(mactivity_qa, [NextQaSample, ResetQaSample]);
+gpui_kit::actions!(
+    mactivity_qa,
+    [NextQaSample, ResetQaSample, SustainedQaSample]
+);
 
 #[derive(Clone, Copy, Debug)]
 enum Launch {
@@ -231,177 +235,31 @@ impl Render for Shell {
     }
 }
 
-struct Persistence {
-    writer: IntervalPreferences,
-    results: Rc<mpsc::Receiver<(SampleInterval, bool)>>,
-    feedback: Option<Task<()>>,
-}
-
-impl Persistence {
-    fn start(config: IntervalConfig) -> io::Result<Self> {
-        let path = config.path?;
-        let (send, results) = mpsc::channel();
-        let notify = move |interval, result: io::Result<()>| {
-            if send.send((interval, result.is_err())).is_err() {
-                // The window closed; shutdown also reports the final result.
-            }
-        };
-        let writer = {
-            #[cfg(all(test, debug_assertions))]
-            if let Some(probe) = config.probe {
-                IntervalPreferences::start_with_probe(&path, notify, probe)
-            } else {
-                IntervalPreferences::start(&path, notify)
-            }
-            #[cfg(not(all(test, debug_assertions)))]
-            IntervalPreferences::start(&path, notify)
-        }?;
-        Ok(Self {
-            writer,
-            results: Rc::new(results),
-            feedback: None,
-        })
-    }
-
-    fn save(
-        &mut self,
-        interval: SampleInterval,
-        cx: &mut Context<DashboardView>,
-    ) -> io::Result<()> {
-        self.writer.set_interval(interval)?;
-        // Only wait while a selection is outstanding. Replacing the task stops
-        // the previous listener, not an in-flight write or the live sampler.
-        let results = Rc::clone(&self.results);
-        self.feedback = Some(cx.spawn(async move |view, cx| {
-            let failed = loop {
-                match results.try_recv() {
-                    Ok((saved, failed)) if saved == interval => break failed,
-                    Ok(_) => continue,
-                    Err(mpsc::TryRecvError::Disconnected) => break true,
-                    Err(mpsc::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(10))
-                            .await;
-                    }
-                }
-            };
-            if let Some(view) = view.upgrade() {
-                view.update(cx, |view, cx| view.report_save(interval, failed, cx));
-            }
-        }));
-        Ok(())
-    }
-
-    fn finish(writer: IntervalPreferences) {
-        if let Err(error) = writer.shutdown(Duration::from_secs(2)) {
-            eprintln!("Mactivity 갱신 간격을 저장할 수 없습니다: {error}");
-        }
-    }
-}
-
-/// One window session owns collection; the view owns navigation and focus.
-struct MonitorSession {
-    binding: LiveBinding,
-    persistence: Option<io::Result<Persistence>>,
-    closing: bool,
-    _subscriptions: Vec<Subscription>,
-}
-impl Global for MonitorSession {}
-
-impl MonitorSession {
-    fn bind(
-        feed: LiveFeed,
-        config: Option<IntervalConfig>,
-        window: &mut Window,
-        cx: &mut Context<DashboardView>,
-    ) -> Self {
-        let binding = feed.bind(window, cx, |view, update, cx| match update.into_sample() {
-            Some(sample) => view.update_snapshot(sample, cx),
-            None => view.clear_snapshot(cx),
-        });
-        let session = binding.session().clone();
-        let events = cx.subscribe(&cx.entity(), move |view, _, event, cx| match event {
-            DashboardEvent::AdvancedSensors(enabled) => session.set_advanced(*enabled),
-            DashboardEvent::IntervalChanged(interval) => {
-                session.set_interval(*interval);
-                let failed =
-                    cx.update_global::<MonitorSession, _>(|monitor, cx| {
-                        match &mut monitor.persistence {
-                            Some(Ok(store)) => store.save(*interval, cx).is_err(),
-                            Some(Err(_)) => true,
-                            None => false,
-                        }
-                    });
-                if failed {
-                    view.report_save(*interval, true, cx);
-                }
-            }
-            #[cfg(all(test, debug_assertions))]
-            DashboardEvent::ActivityChanged(_) => {}
-        });
-        let id = window.window_handle().window_id();
-        let closed = cx.on_window_closed(move |cx, closed| {
-            if closed == id {
-                cx.update_global::<MonitorSession, _>(Self::request_quit);
-            }
-        });
-        let quit = App::on_app_quit(cx, |cx| {
-            // Native termination can bypass the menu and window. GPUI only
-            // gives quit futures 200 ms, so flush in the hook itself here.
-            if let Some(Ok(store)) = cx.global_mut::<MonitorSession>().persistence.take() {
-                Persistence::finish(store.writer);
-            }
-            std::future::ready(())
-        });
-        Self {
-            binding,
-            persistence: config.map(Persistence::start),
-            closing: false,
-            _subscriptions: vec![events, closed, quit],
-        }
-    }
-
-    fn request_quit(&mut self, cx: &mut App) {
-        if self.closing {
-            return;
-        }
-        self.closing = true;
-        self.binding.session().cancel();
-        let Some(Ok(store)) = self.persistence.take() else {
-            self.binding.request_quit(cx);
-            return;
-        };
-        let writer = store.writer;
-        let flush = cx.background_spawn(async move { Persistence::finish(writer) });
-        cx.spawn(async move |cx| {
-            flush.await;
-            cx.update_global::<MonitorSession, _>(|session, cx| session.binding.request_quit(cx));
-        })
-        .detach();
-    }
-}
-
 fn initialize(cx: &mut App) {
     gpui_kit::init(cx);
     DashboardView::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("escape", ReturnToApps, Some("AppInspector")),
+        KeyBinding::new("cmd-,", dashboard::ShowSettings, None),
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-shift-m", ToggleMini, None),
     ]);
-    cx.on_action(|_: &Quit, cx| {
-        if cx.has_global::<MonitorSession>() {
-            cx.update_global::<MonitorSession, _>(MonitorSession::request_quit);
-        } else {
-            cx.quit();
-        }
+    cx.on_action(|_: &Quit, cx| cx.defer(MonitorSession::request_quit));
+    cx.on_action(|_: &ToggleMini, cx| cx.defer(MonitorSession::toggle_mini));
+    cx.on_action(|_: &dashboard::ShowSettings, cx| cx.defer(MonitorSession::show_settings));
+    cx.on_action(|_: &dashboard::ShowDashboard, cx| {
+        cx.defer(MonitorSession::open_dashboard_command)
     });
-    cx.set_menus(menus(false));
+    cx.set_menus(menus(false, true));
 }
 
-fn menus(updates_available: bool) -> Vec<Menu> {
+fn menus(updates_available: bool, monitor_commands: bool) -> Vec<Menu> {
     let mut app_items = vec![MenuItem::action("설정…", dashboard::ShowSettings)];
     if updates_available {
         app_items.push(MenuItem::action("업데이트 확인…", CheckForUpdates));
+    }
+    if monitor_commands {
+        app_items.push(MenuItem::action("미니 창 열기/닫기", ToggleMini));
     }
     app_items.extend([
         MenuItem::separator(),
@@ -417,7 +275,7 @@ fn menus(updates_available: bool) -> Vec<Menu> {
             name: "이동".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Dashboard", dashboard::ShowDashboard),
+                MenuItem::action("Dashboard 열기", dashboard::ShowDashboard),
                 MenuItem::action("CPU", dashboard::ShowCpu),
                 MenuItem::action("GPU", dashboard::ShowGpu),
                 MenuItem::action("RAM", dashboard::ShowRam),
@@ -432,7 +290,7 @@ fn menus(updates_available: bool) -> Vec<Menu> {
 #[cfg(debug_assertions)]
 fn bind_fixture_keys(cx: &mut App, session: live::LiveSession) {
     use fixtures::FixtureStep;
-    const STEPS: [FixtureStep; 16] = [
+    const STEPS: [FixtureStep; 17] = [
         FixtureStep::Steady,
         FixtureStep::RankCrossover,
         FixtureStep::DeniedHelper,
@@ -449,6 +307,7 @@ fn bind_fixture_keys(cx: &mut App, session: live::LiveSession) {
         FixtureStep::Rings(Some(85)),
         FixtureStep::Rings(Some(100)),
         FixtureStep::Rings(None),
+        FixtureStep::NetworkRouteChanged,
     ];
     cx.bind_keys([
         KeyBinding::new("cmd-alt-n", NextQaSample, None),
@@ -457,25 +316,70 @@ fn bind_fixture_keys(cx: &mut App, session: live::LiveSession) {
     let index = Rc::new(Cell::new(0_usize));
     let advance = index.clone();
     let next_session = session.clone();
+    let example_task = Rc::new(std::cell::RefCell::new(None::<Task<()>>));
+    let abandoned_example = example_task.clone();
     cx.on_action(move |_: &NextQaSample, _| {
+        abandoned_example.replace(None);
         let next = (advance.get() + 1) % STEPS.len();
         advance.set(next);
         next_session.set_fixture_step(STEPS[next]);
         eprintln!("Mactivity QA fixture-step={:?}", STEPS[next]);
     });
+    let mut items = vec![
+        MenuItem::action("다음 표본 제어", NextQaSample),
+        MenuItem::action("기본 표본으로", ResetQaSample),
+    ];
+    let sustained = Rc::new(Cell::new(false));
+    if session.is_cpu40() {
+        let example = session.clone();
+        let sustained = sustained.clone();
+        let pending = example_task.clone();
+        cx.on_action(move |_: &SustainedQaSample, cx| {
+            use preferences::diagnosis::StoreStatus;
+            use std::time::Duration;
+            pending.replace(None);
+            if !example
+                .diagnosis()
+                .is_ok_and(|snapshot| snapshot.preferences.record_spikes)
+            {
+                sustained.set(true);
+                example.sustained_example();
+                return;
+            }
+            let example = example.clone();
+            let sustained = sustained.clone();
+            let timer = cx.background_executor().clone();
+            pending.replace(Some(cx.spawn(async move |_| {
+                while example.diagnosis().is_ok_and(|snapshot| {
+                    snapshot.preferences.record_spikes
+                        && snapshot.recording.is_none()
+                        && matches!(snapshot.status, StoreStatus::Saving)
+                }) {
+                    timer.timer(Duration::from_millis(50)).await;
+                }
+                // The fixture's qualifying point is one second before recovery.
+                // Start after the writer has established the consent UTC.
+                timer.timer(Duration::from_secs(2)).await;
+                sustained.set(true);
+                example.sustained_example();
+            })));
+        });
+        items.push(MenuItem::action("지속 부하 예시", SustainedQaSample));
+    }
     cx.on_action(move |_: &ResetQaSample, _| {
+        example_task.replace(None);
         index.set(0);
         session.set_fixture_step(FixtureStep::Steady);
+        if sustained.replace(false) {
+            session.wake();
+        }
         eprintln!("Mactivity QA fixture-step=Steady");
     });
-    let mut menus = menus(false);
+    let mut menus = menus(false, true);
     menus.push(Menu {
         name: "QA".into(),
         disabled: false,
-        items: vec![
-            MenuItem::action("다음 표본 제어", NextQaSample),
-            MenuItem::action("기본 표본으로", ResetQaSample),
-        ],
+        items,
     });
     cx.set_menus(menus);
 }
@@ -506,13 +410,20 @@ fn window_options(shell: bool, cx: &App) -> WindowOptions {
 
 #[cfg(all(test, debug_assertions))]
 fn open_dashboard(cx: &mut App) -> Option<(AnyWindowHandle, Entity<DashboardView>)> {
-    open_dashboard_at(cx, SampleInterval::default())
+    open_dashboard_at(cx, SampleInterval::default(), false)
 }
+
+type DashboardOpener =
+    fn(&mut App, SampleInterval, bool) -> Option<(AnyWindowHandle, Entity<DashboardView>)>;
 
 fn open_dashboard_at(
     cx: &mut App,
     interval: SampleInterval,
+    advanced: bool,
 ) -> Option<(AnyWindowHandle, Entity<DashboardView>)> {
+    let history_session = cx
+        .has_global::<MonitorSession>()
+        .then(|| cx.global::<MonitorSession>().binding.session().clone());
     match gpui_kit::open_window(window_options(false, cx), cx, move |window, cx| {
         Theme::sync_system_appearance(Some(window), cx);
         window
@@ -520,7 +431,11 @@ fn open_dashboard_at(
                 Theme::sync_system_appearance(Some(window), cx);
             })
             .detach();
-        cx.new(|cx| DashboardView::with_interval(interval, window, cx))
+        cx.new(|cx| {
+            DashboardView::with_interval(interval, window, cx)
+                .with_advanced(advanced)
+                .with_history(history_session)
+        })
     }) {
         Ok(opened) => Some(opened),
         Err(error) => {
@@ -540,6 +455,7 @@ fn launch(cx: &mut App, mode: Launch, live: impl FnOnce(&mut App) -> bool) -> bo
         }
         #[cfg(debug_assertions)]
         Launch::KitShell => {
+            cx.set_menus(menus(false, false));
             match gpui_kit::open_window(window_options(true, cx), cx, |window, cx| {
                 cx.new(|cx| Shell::new(window, cx))
             }) {
@@ -556,6 +472,8 @@ fn launch(cx: &mut App, mode: Launch, live: impl FnOnce(&mut App) -> bool) -> bo
 struct IntervalConfig {
     interval: SampleInterval,
     path: io::Result<PathBuf>,
+    diagnosis: Option<io::Result<runtime::diagnosis::Prepared>>,
+    open: DashboardOpener,
     #[cfg(all(test, debug_assertions))]
     probe: Option<preferences::WriteProbe>,
 }
@@ -564,7 +482,13 @@ impl IntervalConfig {
     fn load(path: io::Result<PathBuf>) -> Self {
         Self {
             interval: path.as_deref().map(preferences::load).unwrap_or_default(),
+            diagnosis: path
+                .as_deref()
+                .ok()
+                .and_then(std::path::Path::parent)
+                .map(runtime::diagnosis::Prepared::open),
             path,
+            open: open_dashboard_at,
             #[cfg(all(test, debug_assertions))]
             probe: None,
         }
@@ -576,35 +500,37 @@ fn start_monitor(
     config: Option<IntervalConfig>,
     start: impl FnOnce(SampleInterval) -> io::Result<LiveFeed>,
 ) -> bool {
+    if cx.has_global::<MonitorSession>() {
+        return MonitorSession::show_dashboard(cx);
+    }
     let interval = config.as_ref().map(|c| c.interval).unwrap_or_default();
     let feed = match start(interval) {
         Ok(feed) => feed,
         Err(error) => {
+            #[cfg(debug_assertions)]
+            if config.is_none() && cx.has_global::<runtime::ConsentBootstrap>() {
+                // No session will take the staged fixture writer.
+                drop(cx.remove_global::<runtime::ConsentBootstrap>());
+            }
             eprintln!("Mactivity 측정을 시작할 수 없습니다: {error}");
             return false;
         }
     };
-    let Some((window, view)) = open_dashboard_at(cx, interval) else {
-        return false;
-    };
     #[cfg(debug_assertions)]
     let fixture = config.is_none();
-    match window.update(cx, |_, window, cx| {
-        view.update(cx, |_, cx| MonitorSession::bind(feed, config, window, cx))
-    }) {
-        Ok(session) => {
-            #[cfg(debug_assertions)]
-            if fixture {
-                bind_fixture_keys(cx, session.binding.session().clone());
-            }
-            cx.set_global(session);
-            true
-        }
-        Err(error) => {
-            eprintln!("Mactivity 측정을 창에 연결할 수 없습니다: {error}");
-            false
-        }
+    let session = MonitorSession::bind(feed, config, cx);
+    cx.set_global(session);
+    if !MonitorSession::show_dashboard(cx) {
+        cx.global_mut::<MonitorSession>().finish();
+        return false;
     }
+    MonitorSession::restore_menu(cx);
+    MonitorSession::start_consent(cx);
+    #[cfg(debug_assertions)]
+    if fixture {
+        bind_fixture_keys(cx, cx.global::<MonitorSession>().binding.session().clone());
+    }
+    true
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -648,40 +574,60 @@ fn main() -> ExitCode {
     };
     let status = Rc::new(Cell::new(ExitCode::SUCCESS));
     let result = status.clone();
-    gpui_kit::application()
+    let app = gpui_kit::application()
         .with_quit_mode(match mode {
             Launch::Live => QuitMode::Explicit,
             #[cfg(debug_assertions)]
+            Launch::Fixture(fixtures::FixtureKind::Cpu40) => QuitMode::Explicit,
+            #[cfg(debug_assertions)]
             Launch::Fixture(_) | Launch::KitShell => QuitMode::LastWindowClosed,
         })
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx| {
-            if !launch(cx, mode, |cx| {
-                let restored = cx
-                    .background_spawn(async { IntervalConfig::load(preferences::default_path()) });
-                let result = result.clone();
-                cx.spawn(async move |cx| {
-                    let config = restored.await;
-                    cx.update(|cx| {
-                        if !start_monitor(cx, Some(config), LiveFeed::start) {
-                            result.set(ExitCode::FAILURE);
-                            cx.quit();
-                            return;
-                        }
+        .with_assets(gpui_kit::assets::AllAssets);
+    let consent = match mode {
+        Launch::Live => Some(runtime::ConsentBootstrap::before_launch()),
+        #[cfg(debug_assertions)]
+        Launch::Fixture(fixtures::FixtureKind::Cpu40) => Some(runtime::ConsentBootstrap::fixture(
+            runtime::diagnosis::FixtureDirectory::create()
+                .and_then(runtime::diagnosis::FixtureDirectory::prepare),
+        )),
+        #[cfg(debug_assertions)]
+        Launch::Fixture(_) | Launch::KitShell => None,
+    };
+    app.on_reopen(|cx| {
+        if cx.has_global::<MonitorSession>() {
+            MonitorSession::show_dashboard(cx);
+        }
+    });
+    app.run(move |cx| {
+        if let Some(consent) = consent {
+            cx.set_global(consent);
+        }
+        if !launch(cx, mode, |cx| {
+            let restored =
+                cx.background_spawn(async { IntervalConfig::load(preferences::default_path()) });
+            let result = result.clone();
+            cx.spawn(async move |cx| {
+                let config = restored.await;
+                cx.update(|cx| {
+                    if start_monitor(cx, Some(config), LiveFeed::start) {
                         #[cfg(not(debug_assertions))]
                         if let Some(updater) = updater::Updater::load() {
                             cx.on_action(move |_: &CheckForUpdates, _| updater.check());
-                            cx.set_menus(menus(true));
+                            cx.set_menus(menus(true, true));
                         }
-                    });
-                })
-                .detach();
-                true
-            }) {
-                result.set(ExitCode::FAILURE);
-                cx.quit();
-            }
-        });
+                    } else {
+                        result.set(ExitCode::FAILURE);
+                        cx.quit();
+                    }
+                });
+            })
+            .detach();
+            true
+        }) {
+            result.set(ExitCode::FAILURE);
+            cx.quit();
+        }
+    });
     status.get()
 }
 

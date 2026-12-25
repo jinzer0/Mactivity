@@ -1,14 +1,20 @@
-use super::{SessionOptions, SharedSample};
+use super::{
+    ClockError, DashboardSample, SessionOptions, SharedSample,
+    events::{Consent, Events},
+};
+use crate::dashboard_model::{
+    DashboardStream,
+    history::{HISTORY_SPAN, HistoryIndex},
+};
 use mactivity::metrics::Stamp;
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     future::poll_fn,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Waker},
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-const RETENTION: Duration = Duration::from_secs(900);
-
 /// A reset clears a displayed pre-wake sample; a sample replaces it atomically.
 pub struct LiveUpdate {
     stamp: Stamp,
@@ -28,6 +34,10 @@ impl LiveUpdate {
 
 #[derive(Default)]
 pub(super) struct State {
+    stream: DashboardStream,
+    pub(super) history: HistoryIndex,
+    pub(super) request: u64,
+    pub(super) events: Events,
     pub(super) epoch: u64,
     pub(super) closed: bool,
     pub(super) sleeping: bool,
@@ -36,17 +46,83 @@ pub(super) struct State {
     waiter: Option<Waker>,
 }
 
+impl State {
+    pub(super) fn invalidate_query(&mut self) {
+        self.request = self.request.wrapping_add(1);
+    }
+
+    fn reset_history(&mut self) {
+        self.invalidate_query();
+        self.stream = DashboardStream::default();
+        self.history = HistoryIndex::default();
+        self.events.reset();
+    }
+
+    fn active(&self, epoch: u64) -> bool {
+        !self.closed && !self.sleeping && self.epoch == epoch
+    }
+
+    fn record(&mut self, sample: &DashboardSample, consent: Consent) {
+        if self.history.record(sample) {
+            self.events.observe(sample, consent);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Mailbox(Mutex<State>);
 impl Mailbox {
+    // Only the worker projects. Park its stream between sweeps so sleep and
+    // cancellation can release the model's references even on a 10s interval.
+    pub(super) fn project(
+        &self,
+        epoch: u64,
+        run: impl FnOnce(&mut DashboardStream) -> Result<DashboardSample, ClockError>,
+    ) -> Result<DashboardSample, ClockError> {
+        let mut stream = {
+            let mut state = self.lock();
+            if !state.active(epoch) {
+                return Err(ClockError::OldEpoch);
+            }
+            std::mem::take(&mut state.stream)
+        };
+        let result = run(&mut stream);
+        let mut state = self.lock();
+        if !state.active(epoch) {
+            return Err(ClockError::OldEpoch);
+        }
+        state.stream = stream;
+        result
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn record_example(&self, sample: &DashboardSample, consent: Consent) {
+        let mut state = self.lock();
+        if state.active(sample.stamp().epoch) {
+            state.record(sample, consent);
+        }
+    }
+
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    #[cfg(test)]
     pub(super) fn publish(&self, stamp: Stamp, sample: SharedSample) {
+        self.deliver(stamp, sample, None);
+    }
+
+    pub(super) fn deliver(&self, stamp: Stamp, sample: SharedSample, consent: Option<Consent>) {
         let waiter = {
             let mut state = self.lock();
-            if state.closed || state.sleeping || stamp.epoch != state.epoch {
+            if !state.active(stamp.epoch) {
                 return;
+            }
+            if let Ok(current) = sample.as_ref() {
+                if current.stamp().epoch != stamp.epoch {
+                    return;
+                }
+                let consent = consent.unwrap_or_else(|| state.events.consent());
+                state.record(current, consent);
             }
             state.pending = Some(LiveUpdate {
                 stamp,
@@ -65,6 +141,7 @@ impl Mailbox {
                 return Notification(None);
             }
             state.epoch = epoch;
+            state.reset_history();
             state.pending = Some(LiveUpdate {
                 stamp: Stamp {
                     at: Instant::now(),
@@ -80,6 +157,7 @@ impl Mailbox {
         let waiter = {
             let mut state = self.lock();
             state.closed = true;
+            state.reset_history();
             state.pending = None;
             state.waiter.take()
         };
@@ -91,7 +169,7 @@ impl Mailbox {
             return Poll::Ready(None);
         }
         if let Some(mut update) = state.pending.take() {
-            if now.saturating_duration_since(update.stamp.at) > RETENTION {
+            if now.saturating_duration_since(update.stamp.at) > HISTORY_SPAN {
                 update.sample = None;
             }
             return Poll::Ready(Some(update));
@@ -121,11 +199,14 @@ pub(super) struct Publisher(pub(super) Arc<Mailbox>);
 impl Publisher {
     pub(super) fn options(&self, epoch: u64) -> Option<SessionOptions> {
         let mut state = self.0.lock();
-        if state.closed || state.sleeping || state.epoch != epoch {
+        if !state.active(epoch) {
             return None;
         }
-        Some(state.options.take())
+        let mut options = state.options.take();
+        options.consent = state.events.consent();
+        Some(options)
     }
+    #[cfg(test)]
     pub(super) fn publish(&self, stamp: Stamp, sample: SharedSample) {
         self.0.publish(stamp, sample);
     }

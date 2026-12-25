@@ -7,7 +7,20 @@ use mactivity::{
     sampling::{History, SampleInterval},
     system::{NativeSample, TransferScope},
 };
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+pub mod history;
+use history::{HistoricalSample, HistoryIndex, Insights, LoadTracker, SampleKey};
+mod ranking;
+use ranking::AppNames;
+pub use ranking::{
+    AppIdentity, AppLowerBound, AppRanking, LeaderStatus, ProcessSelection, RankedApp, SortMode,
+    WindowState,
+};
 
 pub const TRACE_SPAN: Duration = Duration::from_secs(60);
 /// Maximum age at publication, independent of the requested sampling interval.
@@ -57,6 +70,7 @@ impl Resource {
 /// `stamp` is the sweep's publication time, on the worker's monotonic clock/epoch.
 pub struct ProducerFrame {
     stamp: Stamp,
+    wall_time: SystemTime,
     interval: SampleInterval,
     system: Observation<NativeSample>,
     apps: Result<AppSnapshot, Missing>,
@@ -66,11 +80,18 @@ impl ProducerFrame {
     pub fn new(stamp: Stamp) -> Self {
         Self {
             stamp,
+            wall_time: SystemTime::now(),
             interval: SampleInterval::default(),
             system: Observation::Missing(Missing::Pending),
             apps: Err(Missing::Pending),
             power: None,
         }
+    }
+    /// Publication UTC for labels and summaries, never for measuring elapsed time.
+    #[must_use]
+    pub fn with_wall_time(mut self, wall_time: SystemTime) -> Self {
+        self.wall_time = wall_time;
+        self
     }
     #[must_use]
     pub fn with_interval(mut self, interval: SampleInterval) -> Self {
@@ -274,17 +295,16 @@ impl ProcessPresentation {
 }
 
 pub struct AppPresentation {
-    owner: Owner,
-    name: String,
+    identity: Arc<AppIdentity>,
     activity: ActivityPresentation<Owner>,
     processes: Vec<ProcessPresentation>,
 }
 impl AppPresentation {
     pub fn owner(&self) -> &Owner {
-        &self.owner
+        &self.identity.owner
     }
     pub fn name(&self) -> &str {
-        &self.name
+        &self.identity.name
     }
     pub fn activity(&self) -> &ActivityPresentation<Owner> {
         &self.activity
@@ -294,7 +314,7 @@ impl AppPresentation {
     }
     pub fn matches(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
-        self.name.to_lowercase().contains(&query)
+        self.name().to_lowercase().contains(&query)
             || self.processes.iter().any(|p| p.matches(&query))
     }
 }
@@ -398,10 +418,15 @@ impl TrendDatum {
 }
 struct TrendFrame {
     stamp: Stamp,
+    sample: Arc<HistoricalSample>,
+    battery: Option<TrendDatum>,
     interval: SampleInterval,
     values: Vec<TrendDatum>,
 }
 pub struct TimelinePoint {
+    key: SampleKey,
+    at: Stamp,
+    published: Stamp,
     x: f64,
     value: Observation<f64>,
     connects: bool,
@@ -409,6 +434,13 @@ pub struct TimelinePoint {
     source: Cow<'static, str>,
 }
 impl TimelinePoint {
+    pub const fn key(&self) -> SampleKey {
+        self.key
+    }
+    /// Graph coordinate, which may precede publication.
+    pub const fn at(&self) -> Stamp {
+        self.at
+    }
     pub fn x(&self) -> f64 {
         self.x
     }
@@ -426,6 +458,8 @@ impl TimelinePoint {
     }
 }
 pub struct Timeline {
+    end: Stamp,
+    span: Duration,
     points: Vec<TimelinePoint>,
     percent_axis: bool,
 }
@@ -434,7 +468,7 @@ impl Timeline {
         &self.points
     }
     pub const fn span(&self) -> Duration {
-        TRACE_SPAN
+        self.span
     }
     pub fn percent_range(&self) -> Option<(f64, f64)> {
         self.percent_axis.then_some((0.0, 100.0))
@@ -443,6 +477,9 @@ impl Timeline {
 
 pub struct DashboardSample {
     stamp: Stamp,
+    key: SampleKey,
+    wall_time: SystemTime,
+    insights: Insights,
     system: Observation<NativeSample>,
     apps: Vec<AppPresentation>,
     apps_reason: Option<Missing>,
@@ -451,6 +488,9 @@ pub struct DashboardSample {
     history: Vec<Arc<TrendFrame>>,
 }
 impl DashboardSample {
+    pub const fn key(&self) -> SampleKey {
+        self.key
+    }
     pub fn stamp(&self) -> Stamp {
         self.stamp
     }
@@ -484,81 +524,13 @@ impl DashboardSample {
         };
         RingPresentation { value }
     }
-    pub fn timeline(&self, key: &TrendKey) -> Timeline {
-        let mut points = Vec::new();
-        let mut previous: Option<(&TrendDatum, Stamp, Stamp)> = None;
-        for frame in &self.history {
-            let Some(datum) = frame.values.iter().find(|d| &d.key == key) else {
-                // An absent app/interface/device is a real break in that series.
-                previous = None;
-                continue;
-            };
-            let at = match datum.value {
-                Observation::Measured(_) => window_end(datum.window),
-                Observation::Partial { .. } | Observation::Missing(_) => frame.stamp,
-            };
-            let Some(age) = self
-                .stamp
-                .at
-                .checked_duration_since(at.at)
-                .filter(|age| *age <= TRACE_SPAN)
-            else {
-                previous = None;
-                continue;
-            };
-            let connects = previous.is_some_and(|(old, old_at, old_frame)| {
-                // The arriving tick owns this edge, even after later cadence changes.
-                let target = frame.interval.duration();
-                let budget = target.saturating_add((target / 2).min(Duration::from_millis(250)));
-                let within_budget = |start, end| {
-                    Interval::between(start, end).is_some_and(|gap| gap.elapsed() <= budget)
-                };
-                let contiguous = match datum.window {
-                    Window::Point(_) => true,
-                    Window::Interval(interval) => interval.start() == window_end(old.window),
-                };
-                within_budget(old_at, at)
-                    && within_budget(old_frame, frame.stamp)
-                    && contiguous
-                    && datum.source == old.source
-                    && datum.unit == old.unit
-                    && matches!(old.value, Observation::Measured(_))
-                    && matches!(datum.value, Observation::Measured(_))
-            });
-            points.push(TimelinePoint {
-                x: 1.0 - age.as_secs_f64() / TRACE_SPAN.as_secs_f64(),
-                value: datum.value,
-                connects,
-                window: datum.window,
-                source: datum.source.clone(),
-            });
-            previous = Some((datum, at, frame.stamp));
-        }
-        Timeline {
-            points,
-            percent_axis: matches!(
-                key,
-                TrendKey::Resource(_) | TrendKey::App(_, Resource::Cpu | Resource::Ram)
-            ),
-        }
-    }
     fn trend_frame(&self, interval: SampleInterval) -> TrendFrame {
         let mut values = Vec::new();
         match &self.system {
             Observation::Measured(n) | Observation::Partial { subtotal: n, .. } => {
                 values.push(TrendDatum::reading(
-                    TrendKey::Resource(Resource::Cpu),
-                    &n.system.cpu.aggregate,
-                    self.stamp,
-                ));
-                values.push(TrendDatum::reading(
                     TrendKey::Resource(Resource::Gpu),
                     &n.system.gpu,
-                    self.stamp,
-                ));
-                values.push(TrendDatum::reading(
-                    TrendKey::Resource(Resource::Ram),
-                    &n.system.memory.used_percent,
                     self.stamp,
                 ));
                 for transfer in &n.transfers {
@@ -575,19 +547,17 @@ impl DashboardSample {
                 }
             }
             Observation::Missing(reason) => {
-                for resource in Resource::ALL {
-                    values.push(TrendDatum::gap(
-                        TrendKey::Resource(resource),
-                        self.stamp,
-                        *reason,
-                    ));
-                }
+                values.push(TrendDatum::gap(
+                    TrendKey::Resource(Resource::Gpu),
+                    self.stamp,
+                    *reason,
+                ));
             }
         }
         for app in &self.apps {
             let usage = app.activity.usage();
             for resource in Resource::ALL {
-                let key = TrendKey::App(app.owner.clone(), resource);
+                let key = TrendKey::App(app.owner().clone(), resource);
                 let reading = match resource {
                     Resource::Cpu => &usage.cpu,
                     Resource::Gpu => &usage.gpu,
@@ -605,18 +575,14 @@ impl DashboardSample {
                 values.push(TrendDatum::reading(key, reading, self.stamp));
             }
             for (key, reading) in [
-                (TrendKey::AppReceived(app.owner.clone()), &usage.received),
-                (TrendKey::AppSent(app.owner.clone()), &usage.sent),
+                (TrendKey::AppReceived(app.owner().clone()), &usage.received),
+                (TrendKey::AppSent(app.owner().clone()), &usage.sent),
             ] {
                 values.push(TrendDatum::reading(key, reading, self.stamp));
             }
         }
         if let Some(power) = &self.power {
-            for point in [
-                PowerPoint::BatteryFlow,
-                PowerPoint::MacInputDc,
-                PowerPoint::WholeMacConsumption,
-            ] {
+            for point in [PowerPoint::MacInputDc, PowerPoint::WholeMacConsumption] {
                 values.push(TrendDatum::reading(
                     TrendKey::Power(point),
                     power.reading(point),
@@ -626,6 +592,14 @@ impl DashboardSample {
         }
         TrendFrame {
             stamp: self.stamp,
+            sample: Arc::new(HistoricalSample::capture(self)),
+            battery: self.power().map(|power| {
+                TrendDatum::reading(
+                    TrendKey::Power(PowerPoint::BatteryFlow),
+                    power.reading(PowerPoint::BatteryFlow),
+                    self.stamp,
+                )
+            }),
             interval,
             values,
         }
@@ -647,23 +621,19 @@ impl std::error::Error for ClockError {}
 /// One collector-owned projection per session. No timers, GUI, or native calls.
 #[derive(Default)]
 pub struct DashboardStream {
-    last: Option<Stamp>,
-    history: History<Arc<TrendFrame>>,
+    sequence: u64,
+    history: HistoryIndex,
+    load: LoadTracker,
+    names: AppNames,
 }
 impl DashboardStream {
     /// Returns an owned, immutable sample; Worker wraps it in Arc once.
     /// A new epoch clears trends. Duplicate, backward and older-epoch frames fail.
     pub fn present(&mut self, frame: ProducerFrame) -> Result<DashboardSample, ClockError> {
-        if let Some(last) = self.last {
-            if frame.stamp.epoch < last.epoch {
-                return Err(ClockError::OldEpoch);
-            }
-            if frame.stamp.at <= last.at {
-                return Err(ClockError::NonAdvancing);
-            }
-            if frame.stamp.epoch != last.epoch {
-                self.history = History::new();
-            }
+        self.history.check(frame.stamp)?;
+        if self.history.changes_epoch(frame.stamp) {
+            self.load = LoadTracker::default();
+            self.names = AppNames::default();
         }
         let physical_bytes = match &frame.system {
             Observation::Measured(n) | Observation::Partial { subtotal: n, .. } => {
@@ -678,43 +648,39 @@ impl DashboardStream {
                 Err(Missing::Stale)
             }
         });
+        self.names.observe(
+            frame.stamp.at,
+            app_input
+                .iter()
+                .flat_map(|snapshot| &snapshot.groups)
+                .map(|group| &group.owner),
+        );
         let (apps, apps_reason, skipped) = match app_input {
             Ok(snapshot) => {
                 let apps = snapshot
                     .groups
                     .into_iter()
-                    .map(|group| {
-                        let name = match &group.owner {
-                            Owner::App(path) => path.file_stem().map_or_else(
-                                || path.to_string_lossy().into_owned(),
-                                |s| s.to_string_lossy().into_owned(),
-                            ),
-                            Owner::System => "System".into(),
-                            Owner::Unassigned => "Unassigned".into(),
-                        };
-                        AppPresentation {
-                            owner: group.owner,
-                            name,
-                            activity: ActivityPresentation {
-                                usage: group.usage,
-                                physical_bytes,
-                                stamp: frame.stamp,
-                            },
-                            processes: group
-                                .members
-                                .into_iter()
-                                .map(|process| ProcessPresentation {
-                                    id: process.id,
-                                    name: process.basename,
-                                    path_error: process.path_error,
-                                    activity: ActivityPresentation {
-                                        usage: process.usage,
-                                        physical_bytes,
-                                        stamp: frame.stamp,
-                                    },
-                                })
-                                .collect(),
-                        }
+                    .map(|group| AppPresentation {
+                        identity: self.names.identity(&group.owner),
+                        activity: ActivityPresentation {
+                            usage: group.usage,
+                            physical_bytes,
+                            stamp: frame.stamp,
+                        },
+                        processes: group
+                            .members
+                            .into_iter()
+                            .map(|process| ProcessPresentation {
+                                id: process.id,
+                                name: process.basename,
+                                path_error: process.path_error,
+                                activity: ActivityPresentation {
+                                    usage: process.usage,
+                                    physical_bytes,
+                                    stamp: frame.stamp,
+                                },
+                            })
+                            .collect(),
                     })
                     .collect();
                 (
@@ -729,8 +695,12 @@ impl DashboardStream {
             }
             Err(reason) => (Vec::new(), Some(reason), [0; 3]),
         };
+        self.sequence = self.sequence.wrapping_add(1);
         let mut sample = DashboardSample {
             stamp: frame.stamp,
+            key: SampleKey::new(frame.stamp.epoch, self.sequence),
+            wall_time: frame.wall_time,
+            insights: Insights::default(),
             system: frame.system,
             apps,
             apps_reason,
@@ -740,12 +710,12 @@ impl DashboardStream {
                 .map(|raw| PowerPresentation::new(raw, frame.stamp)),
             history: Vec::new(),
         };
-        self.last = Some(frame.stamp);
         self.history
-            .push(frame.stamp.at, Arc::new(sample.trend_frame(frame.interval)));
+            .push(Arc::new(sample.trend_frame(frame.interval)));
         // Fresh observations cannot postdate publication. Only the visible
         // suffix can contribute points; the stream keeps the full history.
         let retained = self.history.entries(frame.stamp.at);
+        sample.insights = self.load.observe(retained);
         let first = retained
             .partition_point(|(at, _)| frame.stamp.at.saturating_duration_since(*at) > TRACE_SPAN);
         sample.history = retained
@@ -754,187 +724,6 @@ impl DashboardStream {
             .collect();
         Ok(sample)
     }
-}
-
-#[derive(Default)]
-struct ProcessOrder {
-    ids: Vec<ProcessId>,
-    initialized: bool,
-}
-#[derive(Default)]
-struct ResourceState {
-    order: Vec<Owner>,
-    initialized: bool,
-    process_order: BTreeMap<Owner, ProcessOrder>,
-    selected_app: Option<Owner>,
-    selected_process: Option<ProcessId>,
-}
-#[derive(Default)]
-pub struct WindowState {
-    tab: Tab,
-    resources: [ResourceState; 3],
-}
-pub enum ProcessSelection<'a> {
-    None,
-    Live(&'a ProcessPresentation),
-    Exited(ProcessId),
-    Unavailable(Missing),
-}
-impl WindowState {
-    pub fn tab(&self) -> Tab {
-        self.tab
-    }
-    pub fn set_tab(&mut self, tab: Tab) {
-        self.tab = tab;
-    }
-    pub fn selected_app(&self, resource: Resource) -> Option<&Owner> {
-        self.resources[resource.ix()].selected_app.as_ref()
-    }
-    pub fn selected_process(&self, resource: Resource) -> Option<ProcessId> {
-        self.resources[resource.ix()].selected_process
-    }
-    pub fn select_app(&mut self, resource: Resource, owner: Owner) {
-        let state = &mut self.resources[resource.ix()];
-        if state.selected_app.as_ref() != Some(&owner) {
-            state.selected_app = Some(owner);
-            state.selected_process = None;
-        }
-    }
-    pub fn select_process(&mut self, resource: Resource, id: ProcessId) {
-        self.resources[resource.ix()].selected_process = Some(id);
-    }
-    /// Refreshes order only; collection never changes navigation or selection.
-    pub fn apply(&mut self, sample: &DashboardSample) {
-        if sample.apps_reason.is_some() {
-            return;
-        }
-        for resource in Resource::ALL {
-            let state = &mut self.resources[resource.ix()];
-            let mut newcomers: Vec<_> = sample
-                .apps
-                .iter()
-                .filter(|a| !state.initialized || !state.order.contains(a.owner()))
-                .collect();
-            newcomers.sort_by(|a, b| {
-                metric_order(a.activity.value(resource), b.activity.value(resource))
-                    .then_with(|| a.owner.cmp(&b.owner))
-            });
-            if !state.initialized {
-                state.order.clear();
-                state.initialized = !sample.apps.is_empty()
-                    && sample
-                        .apps
-                        .iter()
-                        .all(|a| baseline_ready(a.activity.value(resource)));
-            }
-            state
-                .order
-                .extend(newcomers.iter().map(|a| a.owner.clone()));
-            for app in &sample.apps {
-                let order = state.process_order.entry(app.owner.clone()).or_default();
-                let mut newcomers: Vec<_> = app
-                    .processes
-                    .iter()
-                    .filter(|p| !order.initialized || !order.ids.contains(&p.id))
-                    .collect();
-                newcomers.sort_by(|a, b| {
-                    metric_order(a.activity.value(resource), b.activity.value(resource))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-                if !order.initialized {
-                    order.ids.clear();
-                    order.initialized = !app.processes.is_empty()
-                        && app
-                            .processes
-                            .iter()
-                            .all(|p| baseline_ready(p.activity.value(resource)));
-                }
-                order.ids.extend(newcomers.iter().map(|p| p.id));
-            }
-        }
-    }
-    pub fn rows<'a>(
-        &self,
-        resource: Resource,
-        sample: &'a DashboardSample,
-        query: &str,
-    ) -> Vec<&'a AppPresentation> {
-        self.resources[resource.ix()]
-            .order
-            .iter()
-            .filter_map(|owner| sample.app(owner))
-            .filter(|app| app.matches(query))
-            .collect()
-    }
-    pub fn processes<'a>(
-        &self,
-        resource: Resource,
-        sample: &'a DashboardSample,
-        query: &str,
-    ) -> Vec<&'a ProcessPresentation> {
-        let state = &self.resources[resource.ix()];
-        let Some(owner) = &state.selected_app else {
-            return Vec::new();
-        };
-        let Some(app) = sample.app(owner) else {
-            return Vec::new();
-        };
-        let Some(order) = state.process_order.get(owner) else {
-            return Vec::new();
-        };
-        let query = query.trim().to_lowercase();
-        let parent_matches = app.name.to_lowercase().contains(&query);
-        order
-            .ids
-            .iter()
-            .filter_map(|id| app.processes.iter().find(|p| p.id == *id))
-            .filter(|p| parent_matches || p.matches(&query))
-            .collect()
-    }
-    pub fn process_selection<'a>(
-        &self,
-        resource: Resource,
-        sample: &'a DashboardSample,
-    ) -> ProcessSelection<'a> {
-        let state = &self.resources[resource.ix()];
-        let Some(id) = state.selected_process else {
-            return ProcessSelection::None;
-        };
-        if let Some(reason) = sample.apps_reason {
-            return ProcessSelection::Unavailable(reason);
-        }
-        match state
-            .selected_app
-            .as_ref()
-            .and_then(|owner| sample.app(owner))
-            .and_then(|app| app.processes.iter().find(|p| p.id == id))
-        {
-            Some(process) => ProcessSelection::Live(process),
-            None => ProcessSelection::Exited(id),
-        }
-    }
-}
-
-fn metric_order(a: Observation<f64>, b: Observation<f64>) -> std::cmp::Ordering {
-    let number = |value| match value {
-        Observation::Measured(n) | Observation::Partial { subtotal: n, .. } => Some(n),
-        Observation::Missing(_) => None,
-    };
-    match (number(a), number(b)) {
-        (Some(a), Some(b)) => b.total_cmp(&a),
-        (a, b) => b.is_some().cmp(&a.is_some()),
-    }
-}
-
-fn baseline_ready(value: Observation<f64>) -> bool {
-    !matches!(
-        value,
-        Observation::Missing(Missing::Pending)
-            | Observation::Partial {
-                reason: Missing::Pending,
-                ..
-            }
-    )
 }
 
 #[cfg(all(test, debug_assertions))]
@@ -1681,7 +1470,7 @@ mod tests {
         ));
     }
 
-    fn raw_usage<S: Clone>(scope: S, at: Stamp, cpu: Observation<f64>) -> Usage<S> {
+    pub(super) fn raw_usage<S: Clone>(scope: S, at: Stamp, cpu: Observation<f64>) -> Usage<S> {
         let unsupported = |source: &'static str, unit, reason| Reading {
             source: source.into(),
             method: Method::Observed,

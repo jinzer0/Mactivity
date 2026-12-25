@@ -5,6 +5,7 @@ use mactivity::{
     apps::{AppGroup, AppSnapshot, Owner, ProcessRow, Usage},
     metrics::*,
     power::{Charge, PowerSnapshot, SensorAccess, Supply, SupplyStatus},
+    sampling::SampleInterval,
     system::*,
 };
 
@@ -180,11 +181,22 @@ pub enum FixtureStep {
     MissingConsumption,
     MismatchedPower,
     ChangedConsumptionSource,
+    NetworkRouteChanged,
+}
+
+/// A diagnosis tick with independent publication, CPU and pressure clocks.
+pub struct DiagnosisFixture {
+    pub cadence: SampleInterval,
+    pub cpu: (Interval, Observation<f64>),
+    pub used_bytes: Observation<u64>,
+    pub pressure: (Stamp, Observation<MemoryPressure>),
+    pub absent_app: Option<Owner>,
 }
 
 pub struct FixtureStream {
     kind: FixtureKind,
     step: FixtureStep,
+    recovered: bool,
     sequence: u64,
     previous: Option<Stamp>,
     origin: Option<Stamp>,
@@ -195,6 +207,7 @@ impl FixtureStream {
         Self {
             kind,
             step: FixtureStep::Steady,
+            recovered: false,
             sequence: 0,
             previous: None,
             origin: None,
@@ -204,17 +217,81 @@ impl FixtureStream {
     /// Apply at the next clock tick; the case remains active until replaced.
     pub fn set_next(&mut self, step: FixtureStep) {
         self.step = step;
+        self.recovered = false;
     }
     /// The caller supplies the clock; no timer, thread or hardware is created here.
     pub fn sample(&mut self, stamp: Stamp) -> Result<DashboardSample, ClockError> {
-        let frame = self.frame(stamp);
-        let sample = self.display.present(frame)?;
+        let mut stream = std::mem::take(&mut self.display);
+        let result = self.sample_in(&mut stream, stamp);
+        self.display = stream;
+        result
+    }
+
+    pub(crate) fn sample_in(
+        &mut self,
+        stream: &mut DashboardStream,
+        stamp: Stamp,
+    ) -> Result<DashboardSample, ClockError> {
+        let frame = self.frame(stamp, None);
+        let sample = stream.present(frame)?;
         self.sequence = self.sequence.saturating_add(1);
         self.previous = Some(stamp);
         if self.origin.is_none_or(|origin| origin.epoch != stamp.epoch) {
             self.origin = Some(stamp);
         }
         Ok(sample)
+    }
+
+    /// Only the recovery crosses the latest-value mailbox. The preceding
+    /// observations use the same event/index path and a fresh worker epoch.
+    pub(crate) fn sustained(
+        &mut self,
+        stream: &mut DashboardStream,
+        end: Stamp,
+        mut publish: impl FnMut(&DashboardSample),
+    ) -> Result<DashboardSample, ClockError> {
+        use std::time::{Duration, SystemTime};
+        *self = Self::new(FixtureKind::Cpu40);
+        let utc = SystemTime::now();
+        let mut previous = Stamp {
+            at: end.at - Duration::from_secs(32),
+            ..end
+        };
+        let initial = self
+            .frame(previous, None)
+            .with_wall_time(utc - Duration::from_secs(32));
+        publish(&stream.present(initial)?);
+        self.set_next(FixtureStep::RankCrossover);
+        for remaining in (1..=31).rev() {
+            let offset = Duration::from_secs(remaining);
+            let stamp = Stamp {
+                at: end.at - offset,
+                ..end
+            };
+            let input = DiagnosisFixture {
+                cadence: SampleInterval::default(),
+                cpu: (
+                    Interval::between(previous, stamp).ok_or(ClockError::NonAdvancing)?,
+                    Observation::Measured(90.0),
+                ),
+                used_bytes: Observation::Measured(8_000_000_000),
+                pressure: (stamp, Observation::Measured(MemoryPressure::Normal)),
+                absent_app: None,
+            };
+            let frame = self
+                .diagnosis_frame(stamp, input)
+                .with_wall_time(utc - offset);
+            publish(&stream.present(frame)?);
+            previous = stamp;
+        }
+        self.set_next(FixtureStep::Steady);
+        self.recovered = true;
+        self.sample_in(stream, end)
+    }
+
+    /// Builds a tick for a caller-owned stream without advancing this fixture.
+    pub fn diagnosis_frame(&self, stamp: Stamp, input: DiagnosisFixture) -> ProducerFrame {
+        self.frame(stamp, Some(input))
     }
 }
 
@@ -328,8 +405,11 @@ fn group(owner: Owner, stamp: Stamp, main: f64, bytes: u64, count: i32) -> AppGr
     }
 }
 impl FixtureStream {
-    fn frame(&self, stamp: Stamp) -> ProducerFrame {
+    fn frame(&self, stamp: Stamp, diagnosis: Option<DiagnosisFixture>) -> ProducerFrame {
         use Observation::Measured as measured;
+        let cadence = diagnosis
+            .as_ref()
+            .map_or_else(SampleInterval::default, |d| d.cadence);
         let memory = memory_sample(&RawMemory {
             stamp,
             physical: CounterField {
@@ -422,8 +502,12 @@ impl FixtureStream {
                 available_bytes: 600_000_000_000,
             },
         ];
+        let interface = match self.step {
+            FixtureStep::NetworkRouteChanged => "fixture-en1",
+            _ => "fixture-en0",
+        };
         let network = select_network(&[Interface {
-            id: "fixture-en0".into(),
+            id: interface.into(),
             kind: InterfaceKind::Physical,
             active: true,
             default_route: true,
@@ -446,7 +530,7 @@ impl FixtureStream {
         };
         let transfers = [
             (
-                TransferScope::Interface("fixture-en0".into()),
+                TransferScope::Interface(interface.into()),
                 2_000_000,
                 500_000,
             ),
@@ -495,7 +579,22 @@ impl FixtureStream {
             | FixtureStep::ExitAndReuse
             | FixtureStep::MissingConsumption
             | FixtureStep::MismatchedPower
-            | FixtureStep::ChangedConsumptionSource => {}
+            | FixtureStep::ChangedConsumptionSource
+            | FixtureStep::NetworkRouteChanged => {}
+        }
+        if let Some(input) = &diagnosis {
+            let window = Window::Interval(input.cpu.0);
+            system.cpu.aggregate.window = window;
+            system.cpu.aggregate.value = input.cpu.1;
+            for core in &mut system.cpu.cores {
+                core.busy.window = window;
+                core.busy.value = input.cpu.1;
+            }
+            system.memory.used.value = input.used_bytes;
+            system.memory.used_percent.value =
+                decimal_gigabytes(input.used_bytes).map(|gb| 100.0 * gb / 16.0);
+            system.memory.pressure.window = Window::Point(input.pressure.0);
+            system.memory.pressure.value = input.pressure.1;
         }
         let native = NativeSample {
             system,
@@ -649,13 +748,30 @@ impl FixtureStream {
                     reading.value = Observation::Missing(Missing::Unavailable);
                 }
                 return ProducerFrame::new(stamp)
+                    .with_interval(cadence)
                     .with_system(Observation::Missing(Missing::Unavailable))
                     .with_apps(Err(Missing::Unavailable))
                     .with_power(power);
             }
-            FixtureStep::Steady | FixtureStep::Rings(_) => {}
+            FixtureStep::Steady | FixtureStep::Rings(_) | FixtureStep::NetworkRouteChanged => {}
+        }
+        if self.recovered {
+            let editor = Owner::App("/Fixture/Editor.app".into());
+            apps.groups.retain(|group| group.owner != editor);
+        }
+        if let Some(input) = diagnosis {
+            apps.groups
+                .retain(|g| input.absent_app.as_ref() != Some(&g.owner));
+            let window = Window::Interval(input.cpu.0);
+            for group in &mut apps.groups {
+                group.usage.cpu.window = window;
+                for member in &mut group.members {
+                    member.usage.cpu.window = window;
+                }
+            }
         }
         ProducerFrame::new(stamp)
+            .with_interval(cadence)
             .with_system(measured(native))
             .with_apps(Ok(apps))
             .with_power(power)
