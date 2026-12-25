@@ -30,12 +30,16 @@ impl LiveBinding {
         let Ok(sample) = sample.as_ref() else {
             return false;
         };
+        // A published sample can be reused until the next scheduled tick.
+        // Read the cadence before locking the mailbox, as lifecycle commands lock control first.
+        let max_age =
+            crate::dashboard_model::MAX_SAMPLE_GAP.max(self.session.interval().duration());
         let state = self.session.0.mailbox.lock();
         let stamp = sample.stamp();
         !state.closed
             && !state.sleeping
             && stamp.epoch == state.epoch
-            && stamp.at.elapsed() <= crate::dashboard_model::MAX_SAMPLE_GAP
+            && stamp.at.elapsed() <= max_age
     }
 }
 

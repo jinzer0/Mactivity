@@ -30,12 +30,16 @@ struct DashboardGate(bool);
 impl Global for DashboardGate {}
 
 fn drive(cx: &mut TestAppContext, h: AnyWindowHandle, command: impl FnOnce(&mut Window, &mut App)) {
+    frame(cx, h, command);
+    cx.run_until_parked();
+}
+
+fn frame(cx: &mut TestAppContext, h: AnyWindowHandle, command: impl FnOnce(&mut Window, &mut App)) {
     cx.update_window(h, |_, window, cx| {
         window.render_frame(cx);
         command(window, cx);
     })
     .unwrap();
-    cx.run_until_parked();
 }
 
 fn start(

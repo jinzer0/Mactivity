@@ -37,8 +37,7 @@ impl LiveSession {
             worker.set_interval(interval);
         }
     }
-    #[cfg(test)]
-    pub fn interval(&self) -> SampleInterval {
+    pub(crate) fn interval(&self) -> SampleInterval {
         self.0
             .lock()
             .worker
