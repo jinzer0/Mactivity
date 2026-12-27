@@ -1,4 +1,4 @@
-use super::{ActivityPresentation, DashboardSample, Resource, current_value};
+use super::{ActivityPresentation, AppPresentation, DashboardSample, Resource, current_value};
 use mactivity::{apps::Owner, metrics::*};
 use std::{cmp::Ordering, sync::Arc};
 
@@ -39,64 +39,94 @@ pub enum LeaderStatus {
     Missing(Missing),
 }
 
+/// Share the top three across readers. The mini window takes just one owned entry.
+#[derive(Clone, Debug)]
+pub struct Leaders<T>(Arc<[RankedApp<T>]>);
+
+impl<T> std::ops::Deref for Leaders<T> {
+    type Target = [RankedApp<T>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a Leaders<T> {
+    type Item = RankedApp<T>;
+    type IntoIter = std::iter::Cloned<std::slice::Iter<'a, RankedApp<T>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter().cloned()
+    }
+}
+
 /// Complete top three and separate attribution gaps from one immutable sample.
 #[derive(Clone, Debug)]
 pub struct AppRanking<T> {
-    pub leaders: Vec<RankedApp<T>>,
+    pub leaders: Leaders<T>,
     pub system: Observation<T>,
     pub unassigned: Observation<T>,
-    pub partial: Vec<AppLowerBound<T>>,
+    pub partial: Arc<[AppLowerBound<T>]>,
     /// Counts by reason for known app groups; skipped identities stay in `DashboardSample::skipped`.
     pub missing: Vec<(Missing, usize)>,
     pub status: LeaderStatus,
 }
 
-impl<T> AppRanking<T> {
-    fn empty(reason: Missing) -> Self {
-        Self {
-            leaders: Vec::new(),
-            system: Observation::Missing(reason),
-            unassigned: Observation::Missing(reason),
-            partial: Vec::new(),
-            missing: Vec::new(),
-            status: LeaderStatus::Missing(reason),
-        }
-    }
-}
-
 impl DashboardSample {
     /// Complete app leaders ranked by raw percent of the device's CPU capacity.
     pub fn cpu_ranking(&self) -> AppRanking<f64> {
-        self.rank(cpu, 0.0)
+        self.rankings.cpu.clone()
     }
 
     /// Complete app leaders ranked by raw footprint bytes, even without a device total.
     pub fn ram_ranking(&self) -> AppRanking<u64> {
-        self.rank(footprint, 0)
+        self.rankings.ram.clone()
     }
+}
 
-    fn rank<T: Copy + PartialOrd>(
-        &self,
-        value: impl Fn(&ActivityPresentation<Owner>) -> Observation<T>,
-        zero: T,
-    ) -> AppRanking<T> {
-        let mut ranking = AppRanking::empty(self.apps_reason.unwrap_or(Missing::Unavailable));
-        if self.apps_reason.is_some() {
-            return ranking;
+pub(super) struct AppRankings {
+    pub(super) cpu: AppRanking<f64>,
+    pub(super) ram: AppRanking<u64>,
+}
+
+impl AppRankings {
+    pub(super) fn capture(
+        apps: &[AppPresentation],
+        reason: Option<Missing>,
+        skipped: [usize; 3],
+    ) -> Self {
+        let apps = reason.map_or(Ok(apps), Err);
+        Self {
+            cpu: AppRanking::rank(apps, skipped, cpu),
+            ram: AppRanking::rank(apps, skipped, footprint),
         }
-        for app in &self.apps {
+    }
+}
+
+impl<T: Copy + Default + PartialOrd> AppRanking<T> {
+    fn rank(
+        apps: Result<&[AppPresentation], Missing>,
+        skipped: [usize; 3],
+        value: impl Fn(&ActivityPresentation<Owner>) -> Observation<T>,
+    ) -> Self {
+        let mut leaders: Vec<RankedApp<T>> = Vec::new();
+        let mut partial = Vec::new();
+        let mut missing = Vec::new();
+        let mut system = Observation::Missing(apps.err().unwrap_or(Missing::Unavailable));
+        let mut unassigned = system;
+        for app in apps.unwrap_or_default() {
             let observed = value(app.activity());
             match app.owner() {
                 Owner::App(_) => match observed {
-                    Observation::Measured(value) if value > zero => {
-                        let position = ranking.leaders.partition_point(|entry| {
+                    Observation::Measured(value) if value > T::default() => {
+                        let position = leaders.partition_point(|entry| {
                             descending(entry.value, value)
                                 .then_with(|| entry.app.owner.cmp(app.owner()))
                                 .is_lt()
                         });
                         if position < 3 {
-                            ranking.leaders.truncate(2);
-                            ranking.leaders.insert(
+                            leaders.truncate(2);
+                            leaders.insert(
                                 position,
                                 RankedApp {
                                     app: Arc::clone(&app.identity),
@@ -106,41 +136,46 @@ impl DashboardSample {
                         }
                     }
                     Observation::Measured(_) => {}
-                    Observation::Partial { subtotal, reason } => {
-                        ranking.partial.push(AppLowerBound {
-                            app: Arc::clone(&app.identity),
-                            subtotal,
-                            reason,
-                        })
-                    }
-                    Observation::Missing(reason) => record_missing(&mut ranking.missing, reason),
+                    Observation::Partial { subtotal, reason } => partial.push(AppLowerBound {
+                        app: Arc::clone(&app.identity),
+                        subtotal,
+                        reason,
+                    }),
+                    Observation::Missing(reason) => record_missing(&mut missing, reason),
                 },
-                Owner::System => ranking.system = observed,
-                Owner::Unassigned => ranking.unassigned = observed,
+                Owner::System => system = observed,
+                Owner::Unassigned => unassigned = observed,
             }
         }
-        ranking.partial.sort_unstable_by(|left, right| {
+        partial.sort_unstable_by(|left, right| {
             descending(left.subtotal, right.subtotal)
                 .then_with(|| left.app.owner.cmp(&right.app.owner))
         });
-        ranking
-            .missing
-            .sort_unstable_by_key(|&(reason, _)| missing_priority(reason));
-        ranking.status = if !ranking.leaders.is_empty() {
+        missing.sort_unstable_by_key(|&(reason, _)| missing_priority(reason));
+        let status = if let Err(reason) = apps {
+            LeaderStatus::Missing(reason)
+        } else if !leaders.is_empty() {
             LeaderStatus::Ranked
-        } else if !ranking.partial.is_empty() {
+        } else if !partial.is_empty() {
             LeaderStatus::Partial
-        } else if let Some(&(reason, _)) = ranking.missing.first() {
+        } else if let Some(&(reason, _)) = missing.first() {
             LeaderStatus::Missing(reason)
         } else {
-            match self.skipped {
+            match skipped {
                 [0, 0, 0] => LeaderStatus::NoActivity,
                 [0, 0, _] => LeaderStatus::Missing(Missing::Unavailable),
                 [0, _, _] => LeaderStatus::Missing(Missing::Stale),
                 [_, _, _] => LeaderStatus::Missing(Missing::PermissionDenied),
             }
         };
-        ranking
+        Self {
+            leaders: Leaders(leaders.into()),
+            system,
+            unassigned,
+            partial: partial.into(),
+            missing,
+            status,
+        }
     }
 }
 

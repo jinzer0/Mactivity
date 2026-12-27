@@ -48,6 +48,22 @@ impl Resident {
 }
 
 impl MonitorSession {
+    pub(crate) fn collection_status(&self) -> Option<&'static str> {
+        self.interruption.map(|reason| reason.message())
+    }
+
+    pub(super) fn present(
+        &self,
+        view: &mut crate::DashboardView,
+        cx: &mut Context<crate::DashboardView>,
+    ) {
+        if let Some(sample) = self.latest() {
+            view.update_snapshot(std::sync::Arc::clone(sample), cx);
+        } else {
+            view.clear_live(self.interruption, cx);
+        }
+    }
+
     pub(crate) fn toggle_mini(cx: &mut App) {
         if !Self::accepts_command(cx) {
             return;
@@ -109,7 +125,7 @@ impl MonitorSession {
         Self::refresh_menu(cx);
     }
 
-    fn accepts_command(cx: &App) -> bool {
+    pub(super) fn accepts_command(cx: &App) -> bool {
         cx.has_global::<Self>() && !cx.global::<Self>().closing
     }
 }

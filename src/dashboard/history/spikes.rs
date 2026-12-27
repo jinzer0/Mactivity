@@ -1,7 +1,11 @@
-use super::{DashboardView, Resource};
+use super::{
+    DashboardView, Instant, Resource, SystemTime, expiry::expires, local_time, time_of_day,
+};
 use crate::{
-    dashboard::visual::{Metrics, hint, section},
-    preferences::diagnosis::{SpikeMeasurement, SpikeSummary, SpikeValue, StoreStatus},
+    dashboard::visual::{Metrics, hint, megabytes, percent, section},
+    preferences::diagnosis::{
+        SpikeMeasurement, SpikeSummary, SpikeValue, StoreFailure, StoreStatus,
+    },
 };
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
@@ -10,7 +14,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::time::SystemTime;
+
+#[cfg(all(test, debug_assertions))]
+mod tests;
 
 impl DashboardView {
     pub(super) fn history_with_spikes(
@@ -25,7 +31,7 @@ impl DashboardView {
             .min_w_0()
             .px_4()
             .when(self.history.alert_expired, |d| {
-                let text = "알림이 가리킨 시점의 기록이 만료되었습니다. 현재 사용량을 표시합니다.";
+                let text = "알림 당시 기록이 만료되었습니다.";
                 d.child(
                     hint(m, text)
                         .id("alert-history-expired")
@@ -56,6 +62,9 @@ impl DashboardView {
                 .disabled(disabled)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.history.spikes_open = !this.history.spikes_open;
+                    if !this.history.spikes_open {
+                        this.history.expiry = None;
+                    }
                     cx.notify();
                 })),
         );
@@ -66,7 +75,8 @@ impl DashboardView {
             return panel;
         };
         let Ok(snapshot) = session.diagnosis() else {
-            return panel.child(hint(m, "요약 저장소를 열지 못했습니다. 설정을 확인하세요."));
+            self.reconcile_spike_expiry(resource, None, cx);
+            return panel.child(hint(m, "요약 조회 실패"));
         };
         let mut summaries = snapshot
             .summaries
@@ -80,21 +90,30 @@ impl DashboardView {
                 measured == resource
             })
             .peekable();
-        let status = match snapshot.status {
-            StoreStatus::Failed(_) => {
-                Some("요약을 저장하거나 삭제하지 못했습니다. 설정의 ‘기록 삭제’로 다시 시도하세요.")
-            }
-            StoreStatus::Saving => Some("변경 적용 중"),
-            StoreStatus::Ready
-                if summaries.peek().is_none() && snapshot.preferences.record_spikes =>
+        let status = match (snapshot.settings_loaded, snapshot.status) {
+            (false, _) => Some("설정 읽기 실패 · 앱 다시 열기"),
+            (true, StoreStatus::Failed(StoreFailure::Access(_)))
+                if !snapshot.summaries_restored =>
             {
-                Some("남아 있는 급등 요약이 없습니다.")
+                Some("요약 접근 실패 · 앱 다시 열기")
             }
-            StoreStatus::Ready if summaries.peek().is_none() => Some("요약 저장이 꺼져 있습니다."),
-            StoreStatus::Ready => None,
+            (true, StoreStatus::Failed(StoreFailure::Write(_))) if !snapshot.summaries_restored => {
+                Some("요약 저장 실패 · 설정에서 저장 상태 확인")
+            }
+            (true, StoreStatus::Saving) => Some("저장 중"),
+            (true, StoreStatus::Ready | StoreStatus::Failed(_)) => {
+                if summaries.peek().is_some() {
+                    None
+                } else if snapshot.preferences.record_spikes {
+                    Some("급등 요약 없음")
+                } else {
+                    Some("요약 저장 꺼짐")
+                }
+            }
         };
         let now = cx.background_executor().now();
-        panel.child(
+        let mut next: Option<Instant> = None;
+        let panel = panel.child(
             section(m, "최근 24시간")
                 .children(status.map(|text| {
                     hint(m, text)
@@ -104,55 +123,100 @@ impl DashboardView {
                         .test_support()
                 }))
                 .children(summaries.map(|summary| {
-                    let key = session.summary_history_key(&summary, now);
                     let row = summary_row(m, &summary);
-                    match key {
-                        Some(key) => row.child(
-                            Button::new(("spike-history", key.sequence()))
-                                .outline()
-                                .xsmall()
-                                .label("당시 표본 보기")
-                                .disabled(disabled)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.inspect_history_sample(resource, key, window, cx);
-                                })),
-                        ),
-                        None => row.child(hint(m, "요약만 남아 있음")),
+                    match session.summary_history_link(&summary, now) {
+                        Some((key, observed_at)) => {
+                            let due = expires(observed_at);
+                            next = Some(next.map_or(due, |previous| previous.min(due)));
+                            row.child(
+                                Button::new(("spike-history", key.sequence()))
+                                    .outline()
+                                    .xsmall()
+                                    .label("당시 사용량 보기")
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let now = cx.background_executor().now();
+                                        let current =
+                                            this.history.session.as_ref().and_then(|session| {
+                                                session.summary_history_key(&summary, now)
+                                            });
+                                        if current == Some(key) {
+                                            this.inspect_history_sample(resource, key, window, cx);
+                                        }
+                                    })),
+                            )
+                        }
+                        None => row.child(hint(m, "상세 기록 없음")),
                     }
                 })),
-        )
+        );
+        self.reconcile_spike_expiry(resource, next, cx);
+        panel
+    }
+
+    fn reconcile_spike_expiry(
+        &self,
+        resource: Resource,
+        deadline: Option<Instant>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.window_visible || self.history.expiry.as_ref().map(|(due, _)| *due) == deadline {
+            return;
+        }
+        // Use the rows actually rendered, including new writer completions,
+        // without a second snapshot or a scan on the sample delivery path.
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |this, cx| {
+                    if this.window_visible
+                        && this.resource() == Some(resource)
+                        && this.history.spikes_open
+                        && !this.history.is_open()
+                    {
+                        this.schedule_history_expiry(deadline, cx);
+                    }
+                });
+            }
+        });
     }
 }
 
-fn summary_row(m: Metrics, summary: &SpikeSummary) -> Div {
+fn clock_text(time: SystemTime) -> Option<String> {
+    let local = local_time(time)?;
+    Some(format!(
+        "{}월 {}일 {}",
+        local.tm_mon + 1,
+        local.tm_mday,
+        time_of_day(local)
+    ))
+}
+
+fn summary_row(m: Metrics, summary: &SpikeSummary) -> Stateful<Div> {
     let reading = summary.reading();
-    let utc = reading.first_at.duration_since(SystemTime::UNIX_EPOCH).ok();
-    let time = utc.map_or_else(
-        || "시각 미확인".into(),
-        |time| {
-            let sec = time.as_secs() % 86_400;
-            format!(
-                "{:02}:{:02}:{:02} UTC",
-                sec / 3_600,
-                sec / 60 % 60,
-                sec % 60
-            )
-        },
-    );
+    let time = clock_text(reading.first_at).unwrap_or_else(|| "시각 —".into());
     let value = match reading.measurement {
         SpikeMeasurement::Measured(value) => reading_value(value),
-        SpikeMeasurement::RamPressureOnly => "메모리 압력 높음 · 사용량 미측정".into(),
+        SpikeMeasurement::RamPressureOnly => "메모리 압력 높음 · 사용량 —".into(),
     };
+    let text = SharedString::from(format!("{time} · {value}"));
     v_flex()
+        .id(format!("spike:{:?}", reading.first_at))
         .min_w_0()
         .gap_1()
         .py_2()
         .border_b_1()
         .border_color(m.border)
-        .child(h_flex().flex_wrap().gap_2().child(format!(
-            "{time} · {value} · {}초",
-            reading.sustained_seconds
-        )))
+        .child(
+            h_flex()
+                .id("spike-reading")
+                .role(Role::Label)
+                .aria_label(text.clone())
+                .test_support()
+                .flex_wrap()
+                .gap_2()
+                .child(text),
+        )
         .children(summary.leaders().iter().map(|leader| {
             hint(
                 m,
@@ -163,7 +227,7 @@ fn summary_row(m: Metrics, summary: &SpikeSummary) -> Div {
 
 fn reading_value(value: SpikeValue) -> String {
     match value {
-        SpikeValue::CpuPercent(percent) => format!("{percent:.1}%"),
-        SpikeValue::RamBytes(bytes) => format!("{:.0} MB", bytes as f64 / 1_000_000.),
+        SpikeValue::CpuPercent(value) => percent(value),
+        SpikeValue::RamBytes(bytes) => megabytes(bytes),
     }
 }

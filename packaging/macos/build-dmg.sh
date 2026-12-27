@@ -5,7 +5,14 @@ set -eu
 app=$1
 image=$2
 identity=$3
-[ -d "$app" ] && [ ! -e "$image" ] && [ ! -L "$image" ]
+if [ ! -d "$app" ]; then
+    echo "App bundle directory does not exist: $app" >&2
+    exit 1
+fi
+if [ -e "$image" ] || [ -L "$image" ]; then
+    echo "DMG output already exists: $image" >&2
+    exit 1
+fi
 codesign --verify --deep --strict "$app"
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/mactivity-dmg-layout.XXXXXX")

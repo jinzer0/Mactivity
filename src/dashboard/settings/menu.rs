@@ -72,13 +72,10 @@ impl MenuSettings {
                         );
                     }),
             )
-            .when(self.can_stay_open, |section| {
-                section.child(hint(
-                    m,
-                    "켜면 Dashboard를 닫아도 측정합니다. ⌘Q로 완전히 종료합니다.",
-                ))
+            .when(self.can_stay_open && self.active, |section| {
+                section.child(hint(m, "창을 닫아도 계속 측정합니다."))
             })
-            .child(hint(m, "표시 지표"))
+            .child(hint(m, "표시할 항목"))
             .child(
                 h_flex().gap_1().children(
                     [
@@ -115,7 +112,7 @@ impl MenuSettings {
                 section.child(menu_notice(
                     m,
                     "menu-bar-save-error",
-                    "메뉴 막대 설정을 저장하지 못했습니다. 설정을 다시 선택해 보세요.",
+                    "메뉴 막대 설정을 저장하지 못했습니다.",
                 ))
             })
     }

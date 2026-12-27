@@ -26,6 +26,24 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// The live interval writer drains after diagnosis shutdown and can outlive
+    /// its quit timeout. Only a real launch keeps the lock until process exit.
+    pub(crate) fn retain_for_process(&self) -> io::Result<()> {
+        static OWNER: std::sync::OnceLock<Arc<std::fs::File>> = std::sync::OnceLock::new();
+        OWNER
+            .set(self.directory_guard()?)
+            .map_err(|_| io::ErrorKind::WouldBlock.into())
+    }
+
+    /// Share the acquired lock without reopening the directory path.
+    pub(crate) fn directory_guard(&self) -> io::Result<Arc<std::fs::File>> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| io::Error::other("diagnosis writer already bound"))?;
+        Ok(store.directory_guard())
+    }
+
     pub(crate) fn open(directory: &Path) -> io::Result<Self> {
         Self::open_with(directory, SystemTime::now, || {})
     }
@@ -129,6 +147,31 @@ impl Drop for Prepared {
             eprintln!("Mactivity 진단 기록을 닫을 수 없습니다: {error}");
         }
     }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[gpui_kit::test]
+fn competing_launch_stops_before_monitor_and_writers(cx: &mut gpui_kit::TestAppContext) {
+    use crate::{Launch, launch_with_interval_path, live::LiveFeed, tests::IntervalSandbox};
+
+    let sandbox = IntervalSandbox::new();
+    let path = sandbox.path();
+    let owner = DiagnosisStore::start(path.parent().unwrap(), SystemTime::now, || {}).unwrap();
+    let mut started = false;
+    cx.update(|cx| {
+        let opened = launch_with_interval_path(
+            cx,
+            Launch::Live,
+            |_| {
+                started = true;
+                Ok(LiveFeed::manual().0)
+            },
+            &path,
+        );
+        assert!(!started, "a competing launch started the collector");
+        assert!(!opened && !cx.has_global::<MonitorSession>() && cx.windows().is_empty());
+    });
+    owner.shutdown().unwrap();
 }
 
 #[cfg(all(test, debug_assertions))]

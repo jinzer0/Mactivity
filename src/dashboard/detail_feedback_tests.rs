@@ -152,7 +152,7 @@ fn unavailable_and_pid_reuse_show_immediately_but_only_flash_on_entry(cx: &mut T
         assert!(window.find(PROCESS_STATUS_CUE).visible());
         assert!(window.try_find(IDENTITY_CUE).is_none());
         let selected = window.find("selected-process");
-        assert!(selected.label().unwrap().contains("측정할 수 없음"));
+        assert!(selected.label().unwrap().contains("측정 불가"));
         assert!(!selected.label().unwrap().contains("종료됨"));
         assert!(window.try_find(APP_MISSING_CUE).is_none());
     });

@@ -2,7 +2,7 @@
 use super::LiveSession;
 use crate::{
     dashboard_model::{
-        DashboardSample, Resource,
+        DashboardSample, Resource, TrendKey,
         history::{HISTORY_SPAN, HistoricalRanking, LoadEvent, SampleKey},
     },
     preferences::diagnosis::{
@@ -103,7 +103,7 @@ impl Events {
         if self.preferences.record_spikes
             && self.consent.recording == consent.recording
             && let Some(store) = &self.store
-            && let Err(error) = record(store, sample.events(), &mut self.summary_links)
+            && let Err(error) = record(store, sample, &mut self.summary_links)
         {
             eprintln!("Mactivity 급등 요약을 저장할 수 없습니다: {error}");
         }
@@ -118,7 +118,7 @@ impl Events {
 
 fn record(
     store: &DiagnosisStore,
-    events: &[LoadEvent],
+    publication: &DashboardSample,
     links: &mut Vec<SummaryLink>,
 ) -> io::Result<()> {
     // Read the actual writer token only at event production, never on UI drain
@@ -127,19 +127,19 @@ fn record(
     let Some(token) = snapshot.recording else {
         return Ok(());
     };
-    for event in events {
-        let summary = summary(event)?;
+    for event in publication.events() {
+        let (summary, observed) = summary(publication, event)?;
         if store.append(&token, summary.clone())? {
             // A wall-clock change can repeat a UTC timestamp. Never use a
             // persisted or ambiguous match to relabel a different publication.
             if let Some(existing) = links.iter_mut().find(|link| link.summary == summary) {
-                existing.stamp = event.sample.stamp();
+                existing.stamp = observed;
                 existing.key = None;
             } else {
                 let key = (!snapshot.summaries.contains(&summary)).then(|| event.sample.key());
                 links.push(SummaryLink {
                     summary,
-                    stamp: event.sample.stamp(),
+                    stamp: observed,
                     key,
                 });
             }
@@ -148,14 +148,27 @@ fn record(
     Ok(())
 }
 
-fn summary(event: &LoadEvent) -> io::Result<SpikeSummary> {
+fn summary(publication: &DashboardSample, event: &LoadEvent) -> io::Result<(SpikeSummary, Stamp)> {
     let sample = &event.sample;
+    // Match the keyed history selection, including its fallback for stale readings.
+    let timeline = publication.timeline(&TrendKey::Resource(event.resource));
+    let observed = timeline
+        .points()
+        .last()
+        .filter(|point| point.key() == sample.key())
+        .ok_or_else(|| io::Error::other("missing spike observation"))?
+        .at();
+    let offset = sample.stamp().at.saturating_duration_since(observed.at);
+    let first_at = sample
+        .wall_time()
+        .checked_sub(offset)
+        .ok_or_else(|| io::Error::other("invalid spike observation time"))?;
     let make = |measurement| SpikeReading {
-        first_at: sample.wall_time(),
+        first_at,
         measurement,
         sustained_seconds: event.duration.as_secs(),
     };
-    match event.resource {
+    let summary = match event.resource {
         Resource::Cpu => {
             let Observation::Measured(percent) = sample.cpu_percent() else {
                 return Err(io::Error::other("missing sustained CPU measurement"));
@@ -173,7 +186,8 @@ fn summary(event: &LoadEvent) -> io::Result<SpikeSummary> {
             ranked(reading, sample.ram_ranking(), SpikeValue::RamBytes)
         }
         Resource::Gpu => Err(io::Error::other("unsupported load event")),
-    }
+    }?;
+    Ok((summary, observed))
 }
 
 fn ranked<T: Copy>(
@@ -218,6 +232,14 @@ impl LiveSession {
         summary: &SpikeSummary,
         now: Instant,
     ) -> Option<SampleKey> {
+        self.summary_history_link(summary, now).map(|(key, _)| key)
+    }
+
+    pub(crate) fn summary_history_link(
+        &self,
+        summary: &SpikeSummary,
+        now: Instant,
+    ) -> Option<(SampleKey, Instant)> {
         let state = self.0.mailbox.lock();
         if state.closed || state.sleeping {
             return None;
@@ -231,7 +253,7 @@ impl LiveSession {
                     && link.stamp.epoch == state.epoch
                     && now.saturating_duration_since(link.stamp.at) <= HISTORY_SPAN
             })
-            .and_then(|link| link.key)
+            .and_then(|link| link.key.map(|key| (key, link.stamp.at)))
     }
 
     pub(crate) fn set_diagnosis_preferences(&self, prefs: DiagnosisPreferences) -> io::Result<()> {

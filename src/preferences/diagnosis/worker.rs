@@ -1,8 +1,9 @@
+mod startup;
 mod write;
 
 use super::{
-    AlertOptOut, DiagnosisPreferences, DiagnosisSnapshot, Disk, MAX_SUMMARIES, RETENTION,
-    Recording, SpikeSummary, StoreStatus,
+    AlertOptOut, DiagnosisPreferences, DiagnosisSnapshot, Directory, Disk, MAX_SUMMARIES,
+    Recording, SpikeSummary, StoreFailure, StoreStatus,
 };
 use std::{
     collections::VecDeque,
@@ -12,6 +13,14 @@ use std::{
 };
 pub(super) use write::run;
 use write::{Action, Settings, Work};
+
+const EXPIRY_RETRY: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+pub(super) enum Close {
+    Drain,
+    Shutdown,
+}
 
 pub(super) struct Mailbox {
     state: Mutex<State>,
@@ -34,11 +43,11 @@ impl Mailbox {
         self.changed.notify_one();
     }
 
-    pub(super) fn close(&self) {
+    pub(super) fn close(&self, close: Close) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .closed = true;
+            .closed = Some(close);
         self.wake();
     }
 
@@ -53,7 +62,7 @@ impl Mailbox {
             if let Some(work) = state.next_work(now) {
                 return Ok(Some(work));
             }
-            if state.closed {
+            if state.closed.is_some() {
                 return Ok(None);
             }
             match state.expiry_wait(now) {
@@ -72,65 +81,77 @@ fn lock_error<T>(_: PoisonError<T>) -> io::Error {
     io::Error::other("diagnosis mailbox poisoned")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordingOptOut {
+    Marked,
+    Unmarked,
+}
+
+enum Recovery {
+    None,
+    EraseOff { acknowledge: bool },
+    Reload,
+    AccessFailed,
+    ExpiryFailed,
+    SummariesRestored,
+}
+
 pub(super) struct State {
     preferences: DiagnosisPreferences,
+    saved: Option<DiagnosisPreferences>,
+    settings_error: Option<Arc<io::Error>>,
     status: StoreStatus,
     alert_opt_out: AlertOptOut,
+    recording_opt_out: Option<RecordingOptOut>,
     generation: Arc<()>,
     recording: Option<Recording>,
     summaries: Vec<SpikeSummary>,
     pending: VecDeque<SpikeSummary>,
     save_settings: bool,
+    saving_recording: bool,
     erase_required: bool,
+    recovery: Recovery,
     expiry_retry: Option<Instant>,
     refresh: bool,
-    closed: bool,
+    closed: Option<Close>,
 }
 
 impl State {
-    pub(super) fn load(disk: &Disk, now: SystemTime) -> Self {
-        let mut state = Self {
-            preferences: DiagnosisPreferences::default(),
-            status: StoreStatus::Ready,
-            alert_opt_out: AlertOptOut::Ready,
-            generation: Arc::new(()),
-            recording: None,
-            summaries: Vec::new(),
-            pending: VecDeque::new(),
-            save_settings: false,
-            erase_required: false,
-            expiry_retry: None,
-            refresh: false,
-            closed: false,
-        };
-        let loaded = (|| {
-            state.preferences = disk.load_settings()?;
-            if state.preferences.record_spikes {
-                state.summaries = disk.load_summaries(now)?;
-                state.resume_recording(now);
-            } else {
-                disk.erase()?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = loaded {
-            state.fail(Arc::new(error));
-        }
-        state
-    }
-
     pub(super) fn snapshot(&self, now: SystemTime) -> DiagnosisSnapshot {
+        let saved = self.saved.unwrap_or_default();
         DiagnosisSnapshot {
             preferences: self.preferences,
+            settings_loaded: self.saved.is_some(),
+            menu_save_failed: self.settings_error.is_some()
+                && (self.preferences.show_menu != saved.show_menu
+                    || self.preferences.menu_metric != saved.menu_metric),
+            notify_save_failed: self.settings_error.is_some()
+                && self.preferences.notify != saved.notify,
             status: self.status.clone(),
+            summaries_restored: matches!(self.recovery, Recovery::SummariesRestored)
+                && self.preferences.record_spikes
+                && self.recording.is_none()
+                && !self.erase_required,
             alert_opt_out: self.alert_opt_out.clone(),
+            recording_restart_risk: (saved.record_spikes || self.saving_recording)
+                && self.recording_opt_out == Some(RecordingOptOut::Unmarked),
+            recording_stopped: self.preferences.record_spikes
+                && saved.record_spikes
+                && self.recording.is_none()
+                && !self.erase_required,
             recording: self.recording.clone(),
-            summaries: self
-                .summaries
-                .iter()
-                .filter(|summary| !self.erase_required && summary.retained_at(now))
-                .cloned()
-                .collect(),
+            summaries: if self.saved.is_some()
+                && self.preferences.record_spikes
+                && !self.erase_required
+            {
+                self.summaries
+                    .iter()
+                    .filter(|summary| summary.retained_at(now))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -143,10 +164,27 @@ impl State {
     fn require_erase(&mut self) {
         self.disarm_recording();
         self.erase_required = true;
+        match &mut self.recovery {
+            Recovery::EraseOff { acknowledge } => {
+                *acknowledge = false;
+                // The queued settings write can run now without accelerating
+                // the already deferred OFF recovery.
+                return;
+            }
+            Recovery::Reload | Recovery::AccessFailed | Recovery::ExpiryFailed => {
+                self.recovery = Recovery::None;
+            }
+            Recovery::None | Recovery::SummariesRestored => {}
+        }
         self.expiry_retry = None;
     }
 
-    pub(super) fn set_preferences(&mut self, preferences: DiagnosisPreferences) -> io::Result<()> {
+    pub(super) fn set_preferences(
+        &mut self,
+        preferences: DiagnosisPreferences,
+        directory: &Directory,
+    ) -> io::Result<()> {
+        self.require_loaded_settings()?;
         if preferences.notify && matches!(self.alert_opt_out, AlertOptOut::Failed { .. }) {
             return Err(io::Error::other("first finish saving notification opt-out"));
         }
@@ -159,6 +197,14 @@ impl State {
         }
         if self.preferences.record_spikes != preferences.record_spikes {
             self.require_erase();
+            if !preferences.record_spikes {
+                // A failed write can leave an earlier marker on the original
+                // directory. Keep tracking it so reconsent can remove it.
+                self.recording_opt_out = Some(match directory.mark_record_opt_out() {
+                    Ok(()) => RecordingOptOut::Marked,
+                    Err(_) => self.recording_opt_out.unwrap_or(RecordingOptOut::Unmarked),
+                });
+            }
             self.status = StoreStatus::Saving;
         } else if !matches!(self.status, StoreStatus::Failed(_)) {
             self.status = StoreStatus::Saving;
@@ -175,10 +221,18 @@ impl State {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    fn require_loaded_settings(&self) -> io::Result<()> {
+        self.saved
+            .map(|_| ())
+            .ok_or_else(|| io::Error::other("diagnosis settings were not loaded"))
+    }
+
+    pub(super) fn clear(&mut self) -> io::Result<()> {
+        self.require_loaded_settings()?;
         self.require_erase();
         self.save_settings = true;
         self.status = StoreStatus::Saving;
+        Ok(())
     }
 
     pub(super) const fn refresh(&mut self) {
@@ -204,12 +258,17 @@ impl State {
             // An unrelated preference edit can still save while a recording
             // error is shown, but cannot silently retry or reactivate recording.
             let healthy = !matches!(self.status, StoreStatus::Failed(_));
+            let erase = self.erase_required && healthy;
+            let record_spikes = self.preferences.record_spikes
+                && (healthy
+                    || (!self.erase_required && self.saved.is_some_and(|s| s.record_spikes)));
+            self.saving_recording = record_spikes;
             Action::Settings(Settings {
                 preferences: DiagnosisPreferences {
-                    record_spikes: self.preferences.record_spikes && healthy,
+                    record_spikes,
                     ..self.preferences
                 },
-                erase: self.erase_required && healthy,
+                erase,
                 opt_out: match &self.alert_opt_out {
                     AlertOptOut::Saving(token) => Some(Arc::clone(token)),
                     AlertOptOut::Ready | AlertOptOut::Failed { .. } => None,
@@ -220,10 +279,14 @@ impl State {
             if added.is_none() && self.expiry_wait(now) != Some(Duration::ZERO) {
                 return None;
             }
-            if self.erase_required {
+            if matches!(self.recovery, Recovery::EraseOff { .. }) {
+                Action::RecoverOff
+            } else if self.erase_required {
                 // An earlier erase may have removed the file before a later
                 // step failed. Never rewrite rows the user already deleted.
                 Action::EraseExpired
+            } else if matches!(self.recovery, Recovery::Reload | Recovery::AccessFailed) {
+                Action::Reload
             } else {
                 Action::Summaries {
                     current: self.summaries.clone(),
@@ -237,29 +300,13 @@ impl State {
         })
     }
 
-    fn expiry_wait(&self, now: SystemTime) -> Option<Duration> {
-        let oldest = self.summaries.last()?;
-        let delay = if self
-            .summaries
-            .iter()
-            .any(|summary| !summary.retained_at(now))
-        {
-            Duration::ZERO
-        } else {
-            oldest
-                .reading
-                .first_at
-                .checked_add(RETENTION)?
-                .duration_since(now)
-                .unwrap_or_default()
-        };
-        Some(self.expiry_retry.map_or(delay, |retry| {
-            delay.max(retry.saturating_duration_since(Instant::now()))
-        }))
-    }
-
     fn resume_recording(&mut self, now: SystemTime) {
-        if self.preferences.record_spikes && self.recording.is_none() {
+        if self.preferences.record_spikes
+            && self.saved.is_some_and(|saved| saved.record_spikes)
+            && !self.erase_required
+            && self.recording_opt_out.is_none()
+            && self.recording.is_none()
+        {
             self.recording = Some(Recording {
                 generation: Arc::clone(&self.generation),
                 since: now,
@@ -267,8 +314,22 @@ impl State {
         }
     }
 
-    fn fail(&mut self, error: Arc<io::Error>) {
+    fn fail(&mut self, error: StoreFailure) {
         self.disarm_recording();
+        if matches!(
+            self.recovery,
+            Recovery::ExpiryFailed | Recovery::SummariesRestored
+        ) {
+            self.recovery = Recovery::None;
+        }
         self.status = StoreStatus::Failed(error);
+    }
+
+    fn finish_record_opt_out(&mut self, directory: &Directory) -> io::Result<()> {
+        if self.recording_opt_out == Some(RecordingOptOut::Marked) {
+            directory.finish_record_opt_out()?;
+        }
+        self.recording_opt_out = None;
+        Ok(())
     }
 }

@@ -9,6 +9,8 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
 fi
 : "${RUNNER_TEMP:?Missing Actions temporary directory}"
 : "${BUILD_NUMBER:?Missing build number}"
+: "${PREVIOUS_APPCAST:?Missing published appcast}"
+sh packaging/macos/check-appcast.sh "$PREVIOUS_APPCAST" "$BUILD_NUMBER" new
 : "${APPLE_CERTIFICATE_P12_BASE64:?Missing Developer ID certificate}"
 : "${APPLE_CERTIFICATE_PASSWORD:?Missing certificate password}"
 : "${APPLE_NOTARY_KEY_BASE64:?Missing notarization key}"
@@ -55,16 +57,52 @@ version=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Inf
 case "$version" in ''|*[!0-9.]*) echo 'Expected a numeric release version.' >&2; exit 1 ;; esac
 filename="Mactivity-$version-mac-arm64"
 
+submit_for_notarization() {
+    result=0
+    xcrun notarytool submit "$2" \
+        --key "$stage/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" \
+        --wait --timeout 25m --output-format json 2>/dev/null > "$3" || result=$?
+
+    # A failed wait can still return a submission ID. Never print raw output.
+    python3 -I -S - "$1" "$3" "$result" <<'PY'
+import json
+import re
+import sys
+
+def reject_non_json_number(_):
+    raise ValueError("Invalid JSON number")
+
+
+kind, path, result = sys.argv[1:]
+try:
+    with open(path, encoding="utf-8") as receipt:
+        pairs = json.load(receipt, object_pairs_hook=tuple, parse_constant=reject_non_json_number)
+except (OSError, ValueError, RecursionError):
+    pairs = ()
+
+fields = dict(pairs) if isinstance(pairs, tuple) else {}
+if isinstance(pairs, tuple) and len(fields) != len(pairs):
+    fields = {}
+submission = fields.get("id")
+has_uuid = isinstance(submission, str) and re.fullmatch(
+    r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", submission
+) is not None
+status = fields.get("status")
+if result == "0" and has_uuid and status == "Accepted":
+    sys.exit(0)
+
+details = [f"Apple notarization failed ({kind})"]
+if has_uuid:
+    details.append(f"submission {submission}")
+if status in ("Accepted", "Invalid", "Rejected", "In Progress"):
+    details.append(f"status {status}")
+print(": ".join(details), file=sys.stderr)
+sys.exit(int(result) or 1)
+PY
+}
+
 ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/submission.zip"
-xcrun notarytool submit "$stage/submission.zip" \
-    --key "$stage/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" \
-    --wait --timeout 25m --output-format json > "$stage/notarization.json"
-status=$(plutil -extract status raw -o - "$stage/notarization.json")
-if [ "$status" != Accepted ]; then
-    printf 'Apple notarization status: %s (submission %s)\n' \
-        "$status" "$(plutil -extract id raw -o - "$stage/notarization.json")" >&2
-    exit 1
-fi
+submit_for_notarization ZIP "$stage/submission.zip" "$stage/notarization.json"
 xcrun stapler staple "$app"
 
 mkdir "$stage/dist" "$stage/verified"
@@ -76,11 +114,8 @@ xcrun stapler validate "$verified"
 spctl --assess --type execute -v "$verified"
 image="$stage/dist/$filename.dmg"
 sh packaging/macos/build-dmg.sh "$app" "$image" "$identity"
-xcrun notarytool submit "$image" \
-    --key "$stage/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID" \
-    --wait --timeout 25m --output-format json > "$stage/dmg-notarization.json"
+submit_for_notarization DMG "$image" "$stage/dmg-notarization.json"
 rm "$stage/notary.p8"
-[ "$(plutil -extract status raw -o - "$stage/dmg-notarization.json")" = Accepted ]
 xcrun stapler staple "$image"
 xcrun stapler validate "$image"
 codesign --verify --strict "$image"

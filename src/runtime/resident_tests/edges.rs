@@ -4,6 +4,206 @@ use mactivity::metrics::Missing;
 use std::path::Path;
 
 #[gpui_kit::test]
+fn silent_start_and_wake_expire_once_and_recover(cx: &mut TestAppContext) {
+    let menu = FakeMenu::default();
+    let (feed, publish) = LiveFeed::manual();
+    let session = feed.session().clone();
+    let dashboard = start(cx, None, &menu, |_| Ok(feed));
+    drive(cx, dashboard, |win, cx| {
+        win.press("cmd-,", cx);
+        win.click("menu-bar-visible", cx);
+        win.press("escape", cx);
+        win.press("cmd-shift-m", cx);
+    });
+    let mini = cx.update(|cx| cx.windows().into_iter().find(|h| *h != dashboard).unwrap());
+    let clock = cx.executor();
+    let changes = std::rc::Rc::new(Cell::new(0));
+    let observed = changes.clone();
+    let _watch = cx.update(|cx| {
+        let view = cx.global::<MonitorSession>().view().unwrap();
+        cx.observe(&view, move |_, _| observed.set(observed.get() + 1))
+    });
+    let status = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update_window(dashboard, |_, win, cx| {
+            win.render_frame(cx);
+            win.find("sample-status").label().unwrap().to_owned()
+        })
+        .unwrap()
+    };
+    let mut expired = Vec::new();
+    for epoch in [0, 1] {
+        if epoch == 1 {
+            session.sleep();
+            cx.run_until_parked();
+            clock.advance_clock(Duration::from_secs(30));
+            menu.shows("CPU —", Some(missing_text(Missing::Pending)), true);
+            session.wake();
+            cx.run_until_parked();
+        }
+        changes.set(0);
+        clock.advance_clock(Duration::from_millis(4_999));
+        assert_eq!(status(cx), missing_text(Missing::Pending));
+        clock.advance_clock(Duration::from_millis(1));
+        let header = status(cx);
+        clock.advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        expired.push((header, menu.unavailable(), changes.get()));
+        frame(cx, mini, |win, _| {
+            assert_eq!(win.find("mini-cpu").value(), Some("—"));
+        });
+        let stamp = Stamp {
+            at: clock.now(),
+            epoch,
+        };
+        publish(
+            stamp,
+            Arc::new(FixtureStream::new(FixtureKind::Cpu40).sample(stamp)),
+        );
+        cx.run_until_parked();
+        menu.shows("CPU 40%", None, true);
+        frame(cx, mini, |win, _| {
+            assert_eq!(win.find("mini-cpu").value(), Some("40%"));
+        });
+    }
+    cx.update(MonitorSession::request_quit);
+    let stale = missing_text(Missing::Stale).to_owned();
+    assert_eq!(
+        expired,
+        vec![(stale.clone(), stale, 1); 2],
+        "start and wake"
+    );
+}
+
+#[gpui_kit::test]
+fn reopening_during_ten_second_sweep_keeps_the_same_deadline(cx: &mut TestAppContext) {
+    let menu = FakeMenu::default();
+    let (feed, publish, finish) = LiveFeed::gated_cpu40();
+    let dashboard = start(cx, None, &menu, |_| Ok(feed));
+    drive(cx, dashboard, |win, cx| {
+        win.press("cmd-,", cx);
+        win.click("menu-bar-visible", cx);
+        win.press("escape", cx);
+    });
+    let clock = cx.executor();
+    let stamp = Stamp {
+        at: clock.now(),
+        epoch: 0,
+    };
+    publish(
+        stamp,
+        Arc::new(FixtureStream::new(FixtureKind::Cpu40).sample(stamp)),
+    );
+    cx.run_until_parked();
+    clock.advance_clock(Duration::from_secs(4));
+    drive(cx, dashboard, |win, cx| {
+        win.press("cmd-,", cx);
+        win.click("interval-10000", cx);
+        win.press("escape", cx);
+        win.press("cmd-2", cx);
+        win.click("app-row:/Fixture/Browser.app", cx);
+    });
+    clock.advance_clock(Duration::from_millis(6_500));
+    cx.run_until_parked();
+    menu.sends(MenuAction::ToggleMini);
+    let mini = cx.update(|cx| cx.windows().into_iter().find(|h| *h != dashboard).unwrap());
+    menu.shows("CPU 40%", None, true);
+    frame(cx, mini, |win, _| {
+        assert_eq!(win.find("mini-cpu").value(), Some("40%"));
+    });
+    drive(cx, dashboard, |win, _| {
+        assert_eq!(win.find("app-total-cpu").value(), Some("24%"));
+        win.remove_window();
+    });
+    menu.sends(MenuAction::OpenDashboard);
+    let reopened = cx.update(|cx| cx.windows().into_iter().find(|h| *h != mini).unwrap());
+    drive(cx, reopened, |win, _| {
+        assert!(win.find("cpu-ring").label().unwrap().contains("40%"));
+    });
+    clock.advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    menu.shows("CPU —", Some(missing_text(Missing::Stale)), true);
+    frame(cx, reopened, |win, _| {
+        assert_eq!(
+            win.find("sample-status").label(),
+            Some(missing_text(Missing::Stale))
+        );
+    });
+    frame(cx, mini, |win, _| {
+        assert_eq!(win.find("mini-cpu").value(), Some("—"));
+    });
+    finish();
+    cx.update(MonitorSession::request_quit);
+}
+
+#[gpui_kit::test]
+fn inspector_and_menu_expire_once_then_resume_until_close(cx: &mut TestAppContext) {
+    let menu = FakeMenu::default();
+    let (feed, publish) = LiveFeed::manual();
+    let session = feed.session().clone();
+    let window = start(cx, None, &menu, |_| Ok(feed));
+    let clock = cx.executor();
+    let mut fixture = FixtureStream::new(FixtureKind::Cpu40);
+    let mut send = |step| {
+        let stamp = Stamp {
+            at: clock.now(),
+            epoch: 0,
+        };
+        fixture.set_next(step);
+        publish(stamp, Arc::new(fixture.sample(stamp)));
+    };
+    send(FixtureStep::Steady);
+    cx.run_until_parked();
+    drive(cx, window, |win, cx| {
+        win.press("cmd-,", cx);
+        win.click("menu-bar-visible", cx);
+        win.press("escape", cx);
+        win.press("cmd-2", cx);
+        win.click("app-row:/Fixture/Browser.app", cx);
+        assert_eq!(win.find("app-total-cpu").value(), Some("24%"));
+    });
+    menu.shows("CPU 40%", None, false);
+    clock.advance_clock(Duration::from_secs(4));
+    send(FixtureStep::RankCrossover);
+    cx.run_until_parked();
+    let changes = std::rc::Rc::new(Cell::new(0));
+    let observed = changes.clone();
+    let _watch = cx.update(|cx| {
+        let view = cx.global::<MonitorSession>().view().unwrap();
+        cx.observe(&view, move |_, _| observed.set(observed.get() + 1))
+    });
+    clock.advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    menu.shows("CPU 42%", None, false);
+    assert_eq!(changes.get(), 0);
+    clock.advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    let delayed = menu.unavailable();
+    assert_eq!(changes.get(), 1);
+    drive(cx, window, |win, _| {
+        assert!(win.try_find("app-row:/Fixture/Browser.app").is_none());
+        assert!(win.try_find("process-inspector").is_none());
+        assert!(win.try_find("app-total-cpu").is_none());
+        assert_eq!(win.find("cpu-device-usage").value(), Some("— · 갱신 지연"));
+        assert_eq!(win.find("history-peak").disabled(), Some(true));
+    });
+    send(FixtureStep::Steady);
+    cx.run_until_parked();
+    menu.shows("CPU 38%", None, false);
+    drive(cx, window, |win, _| {
+        assert_eq!(win.find("process-inspector").focused(), Some(true));
+        assert_eq!(win.find("app-total-cpu").value(), Some("24%"));
+    });
+    session.cancel();
+    cx.run_until_parked();
+    assert_ne!(menu.unavailable(), delayed);
+    drive(cx, window, |win, _| {
+        assert!(win.try_find("process-inspector").is_none());
+    });
+    cx.update(MonitorSession::request_quit);
+}
+
+#[gpui_kit::test]
 fn diagnosis_cached_interval(cx: &mut TestAppContext) {
     let menu = FakeMenu::default();
     // CPU40 supports residency without starting either settings writer.
@@ -20,9 +220,10 @@ fn diagnosis_cached_interval(cx: &mut TestAppContext) {
     frame(cx, first, |window, _| window.remove_window());
     assert!(cx.update(|cx| cx.windows().is_empty()));
 
+    let now = cx.executor().now();
     let cached = |ms, epoch| {
         let stamp = Stamp {
-            at: Instant::now() - Duration::from_millis(ms),
+            at: now - Duration::from_millis(ms),
             epoch,
         };
         Arc::new(FixtureStream::new(FixtureKind::Cpu40).sample(stamp))

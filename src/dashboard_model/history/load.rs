@@ -67,7 +67,8 @@ impl LoadTracker {
         let sample = &current.sample;
         let cpu = &sample.cpu;
         let pressure = &sample.pressure;
-        let cpu_edge = previous.is_some_and(|old| current.connects(old, (&old.sample.cpu, cpu)));
+        let cpu_edge =
+            previous.is_some_and(|old| current.connects(old, (old.sample.cpu.view(), cpu.view())));
         let pressure_edge = previous.is_some_and(|old| {
             let last = &old.sample.pressure;
             last.source == pressure.source

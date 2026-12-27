@@ -2,7 +2,7 @@
 mod disk;
 mod worker;
 
-use disk::Disk;
+use disk::{Directory, Disk};
 use std::{
     io,
     path::Path,
@@ -10,7 +10,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
-use worker::{Mailbox, State};
+use worker::{Close, Mailbox, State};
 
 const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_LEADERS: usize = 3;
@@ -158,7 +158,25 @@ fn invalid(message: &'static str) -> io::Error {
 pub(crate) enum StoreStatus {
     Ready,
     Saving,
-    Failed(Arc<io::Error>),
+    Failed(StoreFailure),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum StoreFailure {
+    Access(Arc<io::Error>),
+    Write(Arc<io::Error>),
+}
+
+impl StoreFailure {
+    pub(crate) fn kind(&self) -> io::ErrorKind {
+        self.error().kind()
+    }
+
+    const fn error(&self) -> &Arc<io::Error> {
+        match self {
+            Self::Access(error) | Self::Write(error) => error,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -183,8 +201,16 @@ pub(crate) struct Recording {
 #[derive(Clone, Debug)]
 pub(crate) struct DiagnosisSnapshot {
     pub preferences: DiagnosisPreferences,
+    pub settings_loaded: bool,
+    pub menu_save_failed: bool,
+    pub notify_save_failed: bool,
     pub status: StoreStatus,
+    /// Summary access or retention cleanup recovered; recording remains stopped.
+    pub summaries_restored: bool,
     pub alert_opt_out: AlertOptOut,
+    pub recording_restart_risk: bool,
+    /// Recording is requested and saved but has no active token outside an erase.
+    pub recording_stopped: bool,
     pub recording: Option<Recording>,
     pub summaries: Vec<SpikeSummary>,
 }
@@ -196,6 +222,8 @@ struct WriteProbe {
 }
 
 pub(crate) struct DiagnosisStore {
+    directory: Arc<std::fs::File>,
+    storage: Directory,
     mailbox: Arc<Mailbox>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     worker: Option<JoinHandle<io::Result<()>>>,
@@ -215,22 +243,36 @@ impl DiagnosisStore {
     }
 
     fn start_inner(
-        disk: Disk,
+        mut disk: Disk,
         clock: impl Fn() -> SystemTime + Send + Sync + 'static,
         notify: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
+        // Loading also removes crash remnants and expires records.
+        let directory = Arc::new(disk.claim()?);
+        let storage = disk.directory().clone();
+        let writer_directory = Arc::clone(&directory);
         let mailbox = Arc::new(Mailbox::new(State::load(&disk, clock())));
         let clock: Arc<dyn Fn() -> SystemTime + Send + Sync> = Arc::new(clock);
         let writer_inbox = Arc::clone(&mailbox);
         let writer_clock = Arc::clone(&clock);
         let worker = thread::Builder::new()
             .name("mactivity-diagnosis".into())
-            .spawn(move || worker::run(disk, &writer_inbox, (&*writer_clock, notify)))?;
+            .spawn(move || {
+                // Implicit drop closes submissions without joining this writer.
+                let _owner = writer_directory;
+                worker::run(disk, &writer_inbox, (&*writer_clock, notify))
+            })?;
         Ok(Self {
+            directory,
+            storage,
             mailbox,
             clock,
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn directory_guard(&self) -> Arc<std::fs::File> {
+        Arc::clone(&self.directory)
     }
 
     /// Newest first, filtered against UTC again even if the writer is busy.
@@ -240,9 +282,12 @@ impl DiagnosisStore {
     }
 
     /// Submit asynchronously; the snapshot reports pending, success or error.
-    /// Disabling recording empties the view and drops queued writes immediately.
+    /// Disabling recording empties the view and drops queued writes immediately;
+    /// only its crash marker is created before returning to the caller.
     pub(crate) fn set_preferences(&self, preferences: DiagnosisPreferences) -> io::Result<()> {
-        self.mailbox.lock()?.set_preferences(preferences)?;
+        self.mailbox
+            .lock()?
+            .set_preferences(preferences, &self.storage)?;
         self.mailbox.wake();
         Ok(())
     }
@@ -269,7 +314,7 @@ impl DiagnosisStore {
     /// Erase without changing the user's preference. Failure closes recording
     /// until the caller retries an erase or explicitly changes consent.
     pub(crate) fn clear(&self) -> io::Result<()> {
-        self.mailbox.lock()?.clear();
+        self.mailbox.lock()?.clear()?;
         self.mailbox.wake();
         Ok(())
     }
@@ -284,18 +329,24 @@ impl DiagnosisStore {
     /// Drain and join on a background executor. Do not open a replacement
     /// writer for the same directory until the previous one has joined.
     pub(crate) fn shutdown(mut self) -> io::Result<()> {
-        self.mailbox.close();
-        match self.worker.take() {
+        self.mailbox.close(Close::Shutdown);
+        let result = match self.worker.take() {
             Some(worker) => worker
                 .join()
                 .map_err(|_| io::Error::other("diagnosis writer panicked"))?,
             None => Ok(()),
+        };
+        // A concurrent spawn can retain a duplicate descriptor until exec.
+        // Unlock after join unless the live app still owns the interval writer.
+        if let Some(directory) = Arc::get_mut(&mut self.directory) {
+            directory.unlock()?;
         }
+        result
     }
 }
 
 impl Drop for DiagnosisStore {
     fn drop(&mut self) {
-        self.mailbox.close();
+        self.mailbox.close(Close::Drain);
     }
 }

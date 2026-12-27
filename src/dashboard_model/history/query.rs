@@ -50,6 +50,10 @@ impl HistoryIndex {
         true
     }
 
+    pub(crate) const fn last_publication(&self) -> Option<Stamp> {
+        self.last
+    }
+
     /// Age on read too, including when the worker has stopped producing.
     pub fn view(&mut self, now: Stamp) -> HistoryView<'_> {
         HistoryView {
@@ -140,7 +144,7 @@ impl Range {
         frames: impl Iterator<Item = &'a TrendFrame>,
     ) -> Timeline {
         let mut points = Vec::new();
-        let mut previous: Option<(&TrendFrame, &TrendDatum)> = None;
+        let mut previous: Option<(&TrendFrame, TrendView<'_>)> = None;
         for frame in frames {
             if frame.stamp.at > self.end.at || self.end.at > self.now.at || self.span.is_zero() {
                 break;
@@ -237,7 +241,7 @@ impl TrendFrame {
             && within(window_end(windows.0), window_end(windows.1))
     }
 
-    pub(super) fn connects(&self, previous: &Self, pair: (&TrendDatum, &TrendDatum)) -> bool {
+    pub(super) fn connects(&self, previous: &Self, pair: (TrendView<'_>, TrendView<'_>)) -> bool {
         let (old, new) = pair;
         // BatteryFlow intervals bound one voltage/current acquisition, not a delta.
         let window = match new.key {

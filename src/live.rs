@@ -20,6 +20,7 @@ mod kit;
 mod native;
 #[path = "live/delivery/query.rs"]
 pub(crate) mod query;
+pub(crate) use kit::Interruption;
 pub use kit::LiveBinding;
 
 /// Every destination borrows the same completed immutable projection.
@@ -60,6 +61,7 @@ impl LiveFeed {
         Self::spawn_on(
             Arc::clone(&mailbox),
             interval,
+            native::QaAppSamples::opt_in(),
             move |tick, cancel, options| {
                 let frame = source.collect(tick, cancel, options);
                 mailbox.project(tick.stamp.epoch, |stream| stream.present(frame))
@@ -74,19 +76,24 @@ impl LiveFeed {
         let mut source = crate::fixtures::FixtureStream::new(kind);
         let mailbox = Arc::new(Mailbox::default());
         mailbox.lock().options.cpu40 = kind == crate::fixtures::FixtureKind::Cpu40;
-        Self::spawn_on(Arc::clone(&mailbox), interval, move |tick, _, options| {
-            mailbox.project(tick.stamp.epoch, |stream| {
-                if options.sustained {
-                    return source.sustained(stream, tick.stamp, |sample| {
-                        mailbox.record_example(sample, options.consent);
-                    });
-                }
-                if let Some(step) = options.step {
-                    source.set_next(step);
-                }
-                source.sample_in(stream, tick.stamp)
-            })
-        })
+        Self::spawn_on(
+            Arc::clone(&mailbox),
+            interval,
+            None,
+            move |tick, _, options| {
+                mailbox.project(tick.stamp.epoch, |stream| {
+                    if options.sustained {
+                        return source.sustained(stream, tick.stamp, |sample| {
+                            mailbox.record_example(sample, options.consent);
+                        });
+                    }
+                    if let Some(step) = options.step {
+                        source.set_next(step);
+                    }
+                    source.sample_in(stream, tick.stamp)
+                })
+            },
+        )
     }
     #[cfg(test)]
     pub fn session(&self) -> &LiveSession {
@@ -103,12 +110,13 @@ impl LiveFeed {
         + Send
         + 'static,
     ) -> io::Result<Self> {
-        Self::spawn_on(Arc::new(Mailbox::default()), interval, collect)
+        Self::spawn_on(Arc::new(Mailbox::default()), interval, None, collect)
     }
 
     fn spawn_on(
         mailbox: Arc<Mailbox>,
         interval: impl Into<SampleInterval>,
+        mut qa_samples: Option<native::QaAppSamples>,
         mut collect: impl FnMut(
             Tick,
             &Cancellation,
@@ -128,14 +136,20 @@ impl LiveFeed {
             if cancel.cancelled() {
                 return;
             }
-            sender.0.deliver(
-                mactivity::metrics::Stamp {
-                    at: Instant::now(),
-                    epoch: tick.stamp.epoch,
-                },
-                Arc::new(result),
-                Some(options.consent),
-            );
+            // Projection finishes after the native sweep. A long sweep must
+            // not acquire a new freshness window when it finally completes.
+            let delivered_apps =
+                sender
+                    .0
+                    .deliver(tick.stamp, Arc::new(result), Some(options.consent));
+            if let Some(progress) = &mut qa_samples
+                && progress
+                    .observe(delivered_apps, Instant::now(), io::stderr().lock())
+                    .is_err()
+            {
+                // A partially written diagnostic cannot resume with a trusted count.
+                qa_samples = None;
+            }
         })?;
         Ok(Self {
             session: LiveSession(Arc::new(Control {
@@ -151,6 +165,9 @@ impl LiveFeed {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+#[path = "live/freshness_tests.rs"]
+mod freshness_tests;
 #[cfg(test)]
 #[path = "live/health_tests.rs"]
 mod health_tests;

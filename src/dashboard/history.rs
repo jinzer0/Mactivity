@@ -18,10 +18,14 @@ use crate::{
         query::{ChartPoint, HistoryQuery, HistoryReply, Selection, Target},
     },
 };
-use expiry::FrozenChart;
+use expiry::{FrozenChart, history_pixels};
 use gpui_kit::*;
 use mactivity::metrics::Stamp;
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant, SystemTime},
+};
 
 gpui_kit::actions!(
     mactivity_history,
@@ -36,6 +40,27 @@ gpui_kit::actions!(
 
 const KEY_CONTEXT: &str = "MactivityHistory";
 
+fn local_time(time: SystemTime) -> Option<libc::tm> {
+    let seconds = time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    let seconds = libc::time_t::try_from(seconds).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: localtime_r initializes the caller-owned tm on success.
+    let local = unsafe {
+        if libc::localtime_r(&seconds, local.as_mut_ptr()).is_null() {
+            return None;
+        }
+        local.assume_init()
+    };
+    Some(local)
+}
+
+fn time_of_day(local: libc::tm) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        local.tm_hour, local.tm_min, local.tm_sec
+    )
+}
+
 struct Entry {
     span: Duration,
     target: Target,
@@ -47,16 +72,18 @@ struct Inspection {
     query: HistoryQuery,
     opener: FocusHandle,
     chart: FrozenChart,
+    plot_pixels: Rc<Cell<Option<u32>>>,
     selection: Option<Selection>,
     request: Option<Task<()>>,
-    expiry: Option<Task<()>>,
 }
 
 pub(super) struct History {
     session: Option<LiveSession>,
     inspection: Option<Inspection>,
+    expiry: Option<(Instant, Task<()>)>,
     chart: FocusHandle,
     toggle: FocusHandle,
+    peak: FocusHandle,
     ranges: [FocusHandle; 2],
     bounds: Rc<Cell<Bounds<Pixels>>>,
     spikes_open: bool,
@@ -68,8 +95,10 @@ impl History {
         Self {
             session: None,
             inspection: None,
+            expiry: None,
             chart: cx.focus_handle(),
             toggle: cx.focus_handle().tab_stop(true),
+            peak: cx.focus_handle().tab_stop(true),
             ranges: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             bounds: Rc::default(),
             spikes_open: false,
@@ -94,6 +123,7 @@ impl History {
     pub(super) fn clear(&mut self) {
         self.spikes_open = false;
         self.alert_expired = false;
+        self.expiry = None;
         if self.inspection.take().is_some()
             && let Some(session) = &self.session
         {
@@ -102,17 +132,26 @@ impl History {
     }
 
     pub(super) fn observe(&mut self, stamp: Stamp) {
-        if let Some(i) = &mut self.inspection {
-            if i.query.end.epoch != stamp.epoch {
-                self.clear();
-            } else if i.deadline().is_some_and(|due| stamp.at >= due) {
-                i.advance(stamp.at);
-            }
+        if self
+            .inspection
+            .as_ref()
+            .is_some_and(|i| i.query.end.epoch != stamp.epoch)
+        {
+            self.clear();
         }
     }
 }
 
 impl DashboardView {
+    pub(super) fn history_visibility_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.window_visible {
+            self.history.expiry = None;
+        } else if self.history.is_open() || self.history.spikes_open {
+            self.refresh_history_chart(cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn with_history(mut self, session: Option<LiveSession>) -> Self {
         self.history.session = session;
         self
@@ -167,18 +206,20 @@ impl DashboardView {
             }),
             resource,
             span,
-            pixels: f32::from(self.history.bounds.get().size.width).max(1.) as u32,
+            // The destination plot may not have had a layout yet.
+            pixels: history_pixels(window.viewport_size().width),
             target,
         };
         let session = session.clone();
         let previous = self.history.inspection.take();
+        self.history.expiry = None;
         self.history.inspection = Some(Inspection {
             query,
             opener: previous.as_ref().map_or(opener, |i| i.opener.clone()),
             chart: FrozenChart::default(),
+            plot_pixels: Rc::default(),
             selection,
             request: None,
-            expiry: None,
         });
         drop(previous);
         self.history.chart.focus(window, cx);
@@ -195,12 +236,13 @@ impl DashboardView {
         }
     }
 
-    fn request_history(&mut self, query: HistoryQuery, cx: &mut Context<Self>) {
+    fn request_history(&mut self, mut query: HistoryQuery, cx: &mut Context<Self>) {
         let (Some(session), Some(inspection)) =
             (&self.history.session, &mut self.history.inspection)
         else {
             return;
         };
+        query.pixels = inspection.plot_pixels.get().unwrap_or(query.pixels);
         inspection.query = query;
         inspection.selection = None;
         let view = cx.weak_entity();
@@ -209,15 +251,20 @@ impl DashboardView {
                 view.update(cx, |view, cx| view.apply_history(reply, cx));
             }
         }));
-        self.refresh_history(cx);
+        if self.window_visible {
+            self.refresh_history_chart(cx);
+            cx.notify();
+        }
     }
 
     fn apply_history(&mut self, reply: HistoryReply, cx: &mut Context<Self>) {
         let Some(inspection) = &mut self.history.inspection else {
             return;
         };
-        inspection.chart = FrozenChart::from_reply(reply.points, reply.keys, &reply.selection);
-        inspection.selection = Some(reply.selection);
-        self.refresh_history(cx);
+        inspection.receive(reply);
+        if self.window_visible {
+            self.refresh_history_chart(cx);
+            cx.notify();
+        }
     }
 }

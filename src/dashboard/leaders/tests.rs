@@ -1,7 +1,9 @@
 use super::super::tests::{open, publish};
 use crate::{
     dashboard_model::DashboardStream,
-    fixtures::{DiagnosisFixture, FixtureStep},
+    fixtures::{DiagnosisFixture, FixtureKind, FixtureStep, FixtureStream},
+    live::LiveFeed,
+    runtime::MonitorSession,
 };
 use gpui_kit::{
     AppContext, InputEvent, MouseButton, MouseUpEvent, TestAppContext,
@@ -21,6 +23,81 @@ const CPU_BROWSER: &str = "leader-CPU:/Fixture/Browser.app";
 const CPU_EDITOR: &str = "leader-CPU:/Fixture/Editor.app";
 const RAM_BROWSER: &str = "leader-RAM:/Fixture/Browser.app";
 const RAM_EDITOR: &str = "leader-RAM:/Fixture/Editor.app";
+
+#[gpui_kit::test]
+fn denied_helper_keeps_measured_apps_selectable_without_rank(cx: &mut TestAppContext) {
+    check_partial_leaders(cx, None);
+}
+
+#[gpui_kit::test]
+fn skipped_process_alone_prevents_definitive_rank(cx: &mut TestAppContext) {
+    // Remove the partial group but retain the skipped identity from DeniedHelper.
+    check_partial_leaders(cx, Some(Owner::App("/Fixture/Browser.app".into())));
+}
+
+fn diagnosis_input(stamp: Stamp, end: Stamp, absent_app: Option<Owner>) -> DiagnosisFixture {
+    let start = Stamp {
+        at: end.at - Duration::from_secs(1),
+        ..end
+    };
+    DiagnosisFixture {
+        cadence: SampleInterval::default(),
+        cpu: (
+            Interval::between(start, end).unwrap(),
+            Observation::Measured(40.),
+        ),
+        used_bytes: Observation::Measured(4_000_000_000),
+        pressure: (stamp, Observation::Measured(MemoryPressure::Normal)),
+        absent_app,
+    }
+}
+
+fn check_partial_leaders(cx: &mut TestAppContext, absent_app: Option<Owner>) {
+    let (feed, send) = LiveFeed::manual();
+    let (dashboard, mini) = cx.update(|cx| {
+        crate::initialize(cx);
+        assert!(crate::start_monitor(cx, None, |_| Ok(feed)));
+        let dashboard = cx.windows()[0];
+        MonitorSession::toggle_mini(cx);
+        let mini = cx.windows().into_iter().find(|h| *h != dashboard).unwrap();
+        (dashboard, mini)
+    });
+    let stamp = Stamp {
+        at: cx.executor().now(),
+        epoch: 0,
+    };
+    let mut fixture = FixtureStream::new(FixtureKind::Cpu40);
+    fixture.set_next(FixtureStep::DeniedHelper);
+    let frame = fixture.diagnosis_frame(stamp, diagnosis_input(stamp, stamp, absent_app));
+    send(stamp, Arc::new(DashboardStream::default().present(frame)));
+    cx.run_until_parked();
+    let mut labels = Vec::new();
+    for (handle, id, resource) in [
+        (dashboard, CPU_EDITOR, "CPU"),
+        (mini, "mini-ram-leader:/Fixture/Editor.app", "RAM"),
+        (mini, "mini-cpu-leader:/Fixture/Editor.app", "CPU"),
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            labels.push(window.find(id).label().unwrap().to_owned());
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(dashboard, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("view-title").label(), Some(resource));
+            assert_eq!(window.find("process-inspector").label(), Some("Editor"));
+        })
+        .unwrap();
+    }
+    for label in &labels {
+        assert!(
+            label.contains("일부 측정") && !label.contains("1위"),
+            "{labels:?}"
+        );
+    }
+}
 
 #[gpui_kit::test]
 fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
@@ -102,9 +179,17 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
         assert!(window.try_find(RAM_BROWSER).is_none());
         assert!(window.find(CPU_EDITOR).visible());
         window.click("leader-disclosure", cx);
+        assert!(!window.find(RAM_EDITOR).label().unwrap().contains("1위"));
         let partial = window.find("leader-partial-CPU:/Fixture/Browser.app");
-        assert!(partial.visible() && partial.label().unwrap().contains("20%"));
-        assert!(window.find("leader-unassigned-CPU").visible());
+        assert!(partial.visible());
+        assert_eq!(
+            partial.label(),
+            Some("Browser · 20% 이상 · 일부 측정: 권한 없음")
+        );
+        let unassigned = window.find("leader-unassigned-CPU");
+        assert!(unassigned.visible());
+        assert_eq!(unassigned.label(), Some("기타 · 5%"));
+        assert!(window.try_find("leader-system-CPU").is_none());
         window.click("leader-disclosure", cx);
     })
     .unwrap();
@@ -134,23 +219,7 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
         } else {
             stamp
         };
-        let start = Stamp {
-            at: end.at - Duration::from_secs(1),
-            ..end
-        };
-        let frame = fixture.diagnosis_frame(
-            stamp,
-            DiagnosisFixture {
-                cadence: SampleInterval::default(),
-                cpu: (
-                    Interval::between(start, end).unwrap(),
-                    Observation::Measured(40.),
-                ),
-                used_bytes: Observation::Measured(4_000_000_000),
-                pressure: (stamp, Observation::Measured(MemoryPressure::Normal)),
-                absent_app,
-            },
-        );
+        let frame = fixture.diagnosis_frame(stamp, diagnosis_input(stamp, end, absent_app));
         Arc::new(stream.present(frame))
     };
     let ram_only = tick(10, None, true);

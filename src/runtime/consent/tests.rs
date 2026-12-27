@@ -1,6 +1,13 @@
+#[path = "tests/alert_retry.rs"]
+mod alert_retry;
+#[path = "tests/fallback.rs"]
+mod fallback;
+#[path = "tests/restart_warning.rs"]
+mod restart_warning;
+
 use super::*;
 use crate::live::LiveSession;
-use gpui_kit::AnyWindowHandle;
+use gpui_kit::{AnyWindowHandle, Window, px, size};
 use std::{fs, path::Path};
 
 struct Setup<Publish> {
@@ -34,13 +41,7 @@ fn start(
         initialize(cx);
         cx.set_reduce_motion(true);
         cx.set_global(ConsentBootstrap::testing(sim.clone()));
-        let config = IntervalConfig {
-            interval: SampleInterval::default(),
-            path: Ok(path.to_owned()),
-            diagnosis: Some(Ok(prepared)),
-            open: crate::open_dashboard_at,
-            probe: None,
-        };
+        let config = IntervalConfig::load_opened(Ok((path.to_owned(), prepared)));
         assert!(start_monitor(cx, Some(config), |_| Ok(feed)));
         cx.global_mut::<MonitorSession>().resident.menu.fake = Some(FakeMenu::default());
         (
@@ -69,6 +70,77 @@ fn start(
 fn next_write(cx: &mut TestAppContext, receipts: &mpsc::Receiver<()>) {
     receipts.recv_timeout(WAIT).expect("writer completion");
     cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn diagnosis_enable_save_failure_is_shown_in_open_alert_settings(cx: &mut TestAppContext) {
+    check_enable_save_failure(cx, "notify-sustained", |window| {
+        window.try_find("alert-status").is_some_and(|status| {
+            status.visible()
+                && status
+                    .label()
+                    .is_some_and(|label| label.contains("저장 실패"))
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn diagnosis_enable_save_failure_is_shown_in_open_menu_settings(cx: &mut TestAppContext) {
+    check_enable_save_failure(cx, "menu-bar-visible", |window| {
+        window
+            .try_find("menu-bar-save-error")
+            .is_some_and(|status| status.visible())
+    });
+}
+
+fn check_enable_save_failure(
+    cx: &mut TestAppContext,
+    setting: &'static str,
+    has_save_error: impl Fn(&Window) -> bool,
+) {
+    let sandbox = IntervalSandbox::new();
+    let path = sandbox.path();
+    let dir = path.parent().unwrap();
+    let Setup {
+        window, receipts, ..
+    } = start(cx, &path);
+    cx.simulate_window_resize(window, size(px(1100.), px(1100.)));
+    drive(cx, window, |window, cx| window.press("cmd-,", cx));
+    drive(cx, window, |window, _| {
+        assert_eq!(window.find(setting).checked(), Some(false));
+        assert_eq!(window.find("record-spikes").checked(), Some(false));
+        assert!(!has_save_error(window));
+    });
+
+    fs::create_dir(dir.join(".diagnosis-v1.tmp")).unwrap();
+    click_setting(cx, window, setting);
+    next_write(cx, &receipts);
+    assert!(!dir.join("diagnosis-v1").try_exists().unwrap());
+
+    drive(cx, window, |window, _| {
+        assert!(window.find("interval-settings").visible());
+        assert_eq!(window.find("record-spikes").checked(), Some(false));
+        assert!(has_save_error(window), "{setting}: missing save error");
+        assert!(window.try_find("record-status").is_none());
+    });
+    // Saving the other field also persists the original choice.
+    fs::remove_dir(dir.join(".diagnosis-v1.tmp")).unwrap();
+    let other = if setting == "notify-sustained" {
+        "menu-bar-visible"
+    } else {
+        "notify-sustained"
+    };
+    click_setting(cx, window, other);
+    next_write(cx, &receipts);
+    drive(cx, window, |window, _| {
+        assert!(!has_save_error(window));
+        assert_eq!(window.find(setting).checked(), Some(true));
+    });
+    cx.update(MonitorSession::request_quit);
+    let reopened = DiagnosisStore::start(dir, SystemTime::now, || {}).unwrap();
+    let saved = reopened.snapshot().unwrap().preferences;
+    reopened.shutdown().unwrap();
+    assert!(saved.notify && saved.show_menu && !saved.record_spikes);
 }
 
 #[gpui_kit::test]
@@ -108,7 +180,7 @@ fn diagnosis_preference_failure(cx: &mut TestAppContext) {
                 .find("alert-status")
                 .label()
                 .unwrap()
-                .contains("다시 실행"),
+                .contains("재실행 시 켜질 수 있음"),
             "the alert setting must warn that a failed disable can revert on restart"
         );
         assert!(window.try_find("retry-alert-disable").is_some());

@@ -27,6 +27,9 @@ impl LiveUpdate {
     pub fn sample(&self) -> Option<&SharedSample> {
         self.sample.as_ref()
     }
+    pub(super) fn started_at(&self) -> Instant {
+        self.stamp.at
+    }
     pub fn into_sample(self) -> Option<SharedSample> {
         self.sample
     }
@@ -106,33 +109,46 @@ impl Mailbox {
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    pub(super) fn reschedule(&self) -> Notification {
+        Notification(self.lock().waiter.take())
+    }
     #[cfg(test)]
     pub(super) fn publish(&self, stamp: Stamp, sample: SharedSample) {
         self.deliver(stamp, sample, None);
     }
 
-    pub(super) fn deliver(&self, stamp: Stamp, sample: SharedSample, consent: Option<Consent>) {
-        let waiter = {
+    /// Reports whether a successful projection with apps was published.
+    pub(super) fn deliver(
+        &self,
+        stamp: Stamp,
+        sample: SharedSample,
+        consent: Option<Consent>,
+    ) -> bool {
+        let (waiter, delivered_apps) = {
             let mut state = self.lock();
             if !state.active(stamp.epoch) {
-                return;
+                return false;
             }
-            if let Ok(current) = sample.as_ref() {
+            let delivered_apps = if let Ok(current) = sample.as_ref() {
                 if current.stamp().epoch != stamp.epoch {
-                    return;
+                    return false;
                 }
                 let consent = consent.unwrap_or_else(|| state.events.consent());
                 state.record(current, consent);
-            }
+                !current.apps().is_empty()
+            } else {
+                false
+            };
             state.pending = Some(LiveUpdate {
                 stamp,
                 sample: Some(sample),
             });
-            state.waiter.take()
+            (state.waiter.take(), delivered_apps)
         };
         if let Some(waiter) = waiter {
             waiter.wake();
         }
+        delivered_apps
     }
     pub(super) fn reset(&self, epoch: u64) -> Notification {
         let waiter = {
@@ -217,7 +233,7 @@ impl Drop for Publisher {
     }
 }
 
-/// One main-thread consumer. Waiting registers a waker and runs no timer.
+/// One main-thread consumer. The binding owns the live deadline, not the queue.
 pub(super) struct Updates {
     pub(super) mailbox: Arc<Mailbox>,
 }

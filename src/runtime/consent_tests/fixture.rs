@@ -42,12 +42,13 @@ pub(super) fn drive(
 
 pub(super) fn click_setting(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &'static str) {
     drive(cx, handle, |window, cx| {
-        if !window.find(id).visible() {
-            let target = window.find(id).bounds().center().y;
-            let viewport = window.find("interval-settings").bounds().center().y;
+        let target = window.find(id).bounds().center().y;
+        let viewport = window.find("interval-settings").bounds();
+        // A clipped control can be visible without its click center being reachable.
+        if target <= viewport.top() || target >= viewport.bottom() {
             window.scroll(
                 "interval-settings",
-                ScrollDelta::Pixels(point(px(0.), viewport - target)),
+                ScrollDelta::Pixels(point(px(0.), viewport.center().y - target)),
                 cx,
             );
         }
@@ -142,7 +143,7 @@ pub(super) fn exercise_authorization(
                 .find("alert-status")
                 .label()
                 .unwrap()
-                .contains("확인하고 있습니다")
+                .contains("확인 중")
         );
     });
     cx.update(|cx| sim.reply(cx)); // current query: denied
@@ -177,13 +178,10 @@ pub(super) fn exercise_erasure(
     ));
     assert!(session.diagnosis().unwrap().recording.is_none());
     drive(cx, window, |window, _| {
-        assert!(
-            window
-                .find("record-status")
-                .label()
-                .unwrap()
-                .contains("실패")
-        );
+        let status = window.find("record-status");
+        let label = status.label().unwrap();
+        assert!(label.contains("기록 중지"));
+        assert!(label.contains("저장 실패"));
     });
     std::fs::remove_dir(summaries_path).unwrap();
     click_setting(cx, window, "clear-spike-summaries");

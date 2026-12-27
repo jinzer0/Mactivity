@@ -1,9 +1,9 @@
 use super::{
-    DashboardView, Entry, ExitHistory, FirstSample, HISTORY_SPAN, Inspection, KEY_CONTEXT,
-    LastSample, NextSample, PreviousSample, Resource, SHORT, Target,
+    ChartPoint, DashboardView, Entry, ExitHistory, FirstSample, HISTORY_SPAN, Inspection,
+    KEY_CONTEXT, LastSample, NextSample, PreviousSample, Resource, SHORT, SampleKey, Target,
 };
 use crate::dashboard::visual::{Metrics, TracePlot, heading, hint, scalar};
-use crate::dashboard_model::{DashboardSample, TrendKey};
+use crate::dashboard_model::{DashboardSample, Timeline, TrendKey};
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -14,8 +14,34 @@ use gpui_kit::*;
 use mactivity::metrics::Stamp;
 use std::{rc::Rc, sync::Arc};
 
+#[path = "peak.rs"]
+mod peak;
 #[path = "summary.rs"]
 mod summary;
+
+fn trace_points<'a>(
+    frozen: Option<&'a [ChartPoint]>,
+    live: Option<&'a Timeline>,
+    resource: Resource,
+) -> impl Iterator<Item = (SampleKey, (f32, Option<f32>, bool))> + 'a {
+    frozen
+        .into_iter()
+        .flatten()
+        .map(|p| (p.key, p.x, p.value, p.connects))
+        .chain(
+            live.into_iter()
+                .flat_map(Timeline::points)
+                .map(|p| (p.key(), p.x(), p.value(), p.connects())),
+        )
+        .map(move |(key, x, value, connects)| {
+            let ratio = match resource {
+                Resource::Cpu => TracePlot::measured(value),
+                Resource::Ram | Resource::Gpu => scalar(value),
+            }
+            .map(|v| (v / 100.) as f32);
+            (key, (x as f32, ratio, connects))
+        })
+}
 
 impl DashboardView {
     pub(in crate::dashboard) fn history_graph(
@@ -32,6 +58,13 @@ impl DashboardView {
         let inspection = history.inspection.as_ref();
         let span = inspection.map_or(SHORT, |i| i.query.span);
         let disabled = self.settings.is_open();
+        let points = inspection.map(|i| Arc::clone(&i.chart.points));
+        let live = sample
+            .filter(|_| inspection.is_none())
+            .map(|s| Rc::new(s.timeline(&TrendKey::Resource(resource))));
+        let painted_end = inspection
+            .map(|i| i.query.end)
+            .or_else(|| live.as_ref().map(|trace| trace.end()));
         let toolbar = h_flex()
             .gap_1()
             .flex_wrap()
@@ -76,7 +109,11 @@ impl DashboardView {
                 Button::new("history-inspect")
                     .ghost()
                     .xsmall()
-                    .label("시점 보기")
+                    .label(if inspection.is_some() {
+                        "마지막 시점"
+                    } else {
+                        "기록 보기"
+                    })
                     .disabled(disabled)
                     .track_focus(&history.toggle)
                     .on_click(cx.listener(move |this, _, win, cx| {
@@ -92,6 +129,7 @@ impl DashboardView {
                         );
                     })),
             )
+            .child(self.history_peak(live.as_deref(), cx))
             .when(inspection.is_some(), |d| {
                 d.child(
                     Button::new("history-live")
@@ -104,27 +142,19 @@ impl DashboardView {
             });
 
         let frozen = inspection.is_some();
-        let points = inspection.map(|i| Arc::clone(&i.chart.points));
-        let live = (!frozen)
-            .then(|| sample.map(|s| s.timeline(&TrendKey::Resource(resource))))
-            .flatten();
-        let cursor = inspection.and_then(Inspection::cursor_x);
-        let painted_end = inspection
-            .map(|i| i.query.end)
-            .or_else(|| live.as_ref().map(|trace| trace.end()));
-        let layout = Rc::clone(&history.bounds);
+        let mode = if frozen {
+            "과거 사용량"
+        } else {
+            "실시간 사용량"
+        };
+        let range = if span == SHORT { "60초" } else { "15분" };
+        let cursor = inspection.and_then(Inspection::cursor);
+        let layout = self.history_plot_layout(cx);
+        let (hit_points, hit_live) = (points.clone(), live.clone());
         let plot = div()
             .id("history-chart")
             .role(Role::Group)
-            .aria_label(format!(
-                "{} · {} · 0–100% · 클릭하여 시점 선택",
-                if frozen {
-                    "고정된 추이"
-                } else {
-                    "시스템 추이"
-                },
-                if span == SHORT { "60초" } else { "15분" },
-            ))
+            .aria_label(format!("{mode} · {range} · 0–100% · 시점 선택"))
             .test_support()
             .track_focus(&history.chart)
             .border_1()
@@ -135,14 +165,30 @@ impl DashboardView {
                 if this.settings.is_open() {
                     return;
                 }
-                let x = TracePlot::fraction(this.history.bounds.get(), event.position().x);
-                let target = painted_end
-                    .and_then(|end| {
-                        end.at
-                            .checked_sub(span.mul_f64(1. - x))
-                            .map(|at| Stamp { at, ..end })
-                    })
-                    .map_or(Target::First, Target::Cursor);
+                let bounds = this.history.bounds.get();
+                let at = event.position();
+                let target = TracePlot::hit_observation(
+                    bounds,
+                    at,
+                    trace_points(hit_points.as_deref(), hit_live.as_deref(), resource),
+                )
+                .or_else(|| {
+                    let (x, key) = cursor?;
+                    key.filter(|_| TracePlot::hit_marker(bounds, at, x))
+                })
+                .map_or_else(
+                    || {
+                        let x = TracePlot::fraction(bounds, at.x);
+                        painted_end
+                            .and_then(|end| {
+                                end.at
+                                    .checked_sub(span.mul_f64(1. - x))
+                                    .map(|at| Stamp { at, ..end })
+                            })
+                            .map_or(Target::First, Target::Cursor)
+                    },
+                    Target::Sample,
+                );
                 if let Some(i) = this.history.inspection.as_ref() {
                     this.history.chart.focus(win, cx);
                     this.request_history(super::HistoryQuery { target, ..i.query }, cx);
@@ -160,37 +206,14 @@ impl DashboardView {
                 }
             }))
             .child(
-                canvas(
-                    move |bounds, _, _| layout.set(bounds),
-                    move |bounds, (), window, _| {
-                        let plot = TracePlot::new(m, m.trace(resource), bounds);
-                        if let Some(points) = points {
-                            plot.paint(
-                                points.iter().map(|p| {
-                                    (
-                                        p.x as f32,
-                                        scalar(p.value).map(|v| (v / 100.) as f32),
-                                        p.connects,
-                                    )
-                                }),
-                                cursor,
-                                window,
-                            );
-                        } else {
-                            plot.paint(
-                                live.iter().flat_map(|trace| trace.points()).map(|p| {
-                                    (
-                                        p.x() as f32,
-                                        scalar(p.value()).map(|v| (v / 100.) as f32),
-                                        p.connects(),
-                                    )
-                                }),
-                                None,
-                                window,
-                            );
-                        }
-                    },
-                )
+                canvas(layout, move |bounds, (), window, _| {
+                    TracePlot::new(m, m.trace(resource), bounds).paint(
+                        trace_points(points.as_deref(), live.as_deref(), resource)
+                            .map(|(_, value)| value),
+                        cursor.map(|(x, _)| x),
+                        window,
+                    );
+                })
                 .w_full()
                 .h(rems(2.)),
             );
@@ -212,33 +235,16 @@ impl DashboardView {
                 cx.listener(|this, _: &NextSample, win, cx| this.history_step(true, win, cx)),
             )
             .gap_2()
-            .child(heading(if frozen {
-                "과거 시스템 사용량"
-            } else {
-                "시스템 추이"
-            }))
+            .child(heading(mode))
             .child(toolbar)
             .child(plot)
             .child(
                 h_flex()
                     .justify_between()
-                    .child(hint(
-                        m,
-                        if span == SHORT {
-                            "60초 전"
-                        } else {
-                            "15분 전"
-                        },
-                    ))
+                    .when(!frozen, |d| d.child(hint(m, format!("{range} 전"))))
                     .child(hint(m, "0–100%"))
-                    .child(hint(m, if frozen { "고정된 끝" } else { "현재" })),
+                    .when(!frozen, |d| d.child(hint(m, "현재"))),
             )
-            .when(frozen, |d| {
-                d.child(hint(
-                    m,
-                    "기록 범위 고정 · ← → 한 표본 · Home / End 양 끝 · Esc 현재로",
-                ))
-            })
             .children(inspection.map(|i| self.history_summary(i, m, cx)));
         Some(self.history_with_spikes(graph, resource, m, cx))
     }

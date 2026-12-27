@@ -20,6 +20,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use live::LiveFeed;
 use mactivity::sampling::SampleInterval;
+use preferences::LockedIntervalPath;
 use runtime::MonitorSession;
 use std::{cell::Cell, io, path::PathBuf, process::ExitCode, rc::Rc};
 
@@ -275,13 +276,13 @@ fn menus(updates_available: bool, monitor_commands: bool) -> Vec<Menu> {
             name: "이동".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Dashboard 열기", dashboard::ShowDashboard),
+                MenuItem::action("대시보드 열기", dashboard::ShowDashboard),
                 MenuItem::action("CPU", dashboard::ShowCpu),
                 MenuItem::action("GPU", dashboard::ShowGpu),
                 MenuItem::action("RAM", dashboard::ShowRam),
-                MenuItem::action("Battery", dashboard::ShowBattery),
-                MenuItem::action("Network", dashboard::ShowNetwork),
-                MenuItem::action("Storage", dashboard::ShowStorage),
+                MenuItem::action("배터리", dashboard::ShowBattery),
+                MenuItem::action("네트워크", dashboard::ShowNetwork),
+                MenuItem::action("저장 공간", dashboard::ShowStorage),
             ],
         },
     ]
@@ -471,7 +472,7 @@ fn launch(cx: &mut App, mode: Launch, live: impl FnOnce(&mut App) -> bool) -> bo
 
 struct IntervalConfig {
     interval: SampleInterval,
-    path: io::Result<PathBuf>,
+    path: io::Result<LockedIntervalPath>,
     diagnosis: Option<io::Result<runtime::diagnosis::Prepared>>,
     open: DashboardOpener,
     #[cfg(all(test, debug_assertions))]
@@ -479,14 +480,50 @@ struct IntervalConfig {
 }
 
 impl IntervalConfig {
+    fn load_live(path: io::Result<PathBuf>) -> io::Result<Self> {
+        let config = Self::for_launch(path)?;
+        if let Some(Ok(store)) = &config.diagnosis {
+            store.retain_for_process()?;
+        }
+        Ok(config)
+    }
+
+    fn for_launch(path: io::Result<PathBuf>) -> io::Result<Self> {
+        let config = Self::load(path);
+        // Unavailable storage permits read-only monitoring. Contention does not.
+        if let Err(error) = &config.path
+            && error.kind() == io::ErrorKind::WouldBlock
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(config)
+    }
+
     fn load(path: io::Result<PathBuf>) -> Self {
+        let opened = path.and_then(|path| {
+            let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            // Claim the shared directory before even reading the interval.
+            let store = runtime::diagnosis::Prepared::open(directory)?;
+            Ok((path, store))
+        });
+        Self::load_opened(opened)
+    }
+
+    fn load_opened(opened: io::Result<(PathBuf, runtime::diagnosis::Prepared)>) -> Self {
+        let opened = opened.and_then(|(path, store)| {
+            let path = LockedIntervalPath::new(path, store.directory_guard()?);
+            Ok((path, store))
+        });
+        let (path, diagnosis) = match opened {
+            Ok((path, store)) => (Ok(path), Some(Ok(store))),
+            Err(error) => (Err(error), None),
+        };
         Self {
-            interval: path.as_deref().map(preferences::load).unwrap_or_default(),
-            diagnosis: path
-                .as_deref()
-                .ok()
-                .and_then(std::path::Path::parent)
-                .map(runtime::diagnosis::Prepared::open),
+            interval: path
+                .as_ref()
+                .map(LockedIntervalPath::load)
+                .unwrap_or_default(),
+            diagnosis,
             path,
             open: open_dashboard_at,
             #[cfg(all(test, debug_assertions))]
@@ -541,7 +578,9 @@ fn launch_with_interval_path(
     interval_path: &std::path::Path,
 ) -> bool {
     launch(cx, mode, |cx| {
-        let config = IntervalConfig::load(Ok(interval_path.to_owned()));
+        let Ok(config) = IntervalConfig::for_launch(Ok(interval_path.to_owned())) else {
+            return false;
+        };
         start_monitor(cx, Some(config), start_live)
     })
 }
@@ -557,7 +596,9 @@ fn launch_with_interval_persistence_probe(
     probe: IntervalPersistenceProbe,
 ) -> bool {
     launch(cx, Launch::Live, |cx| {
-        let mut config = IntervalConfig::load(Ok(interval_path.to_owned()));
+        let Ok(mut config) = IntervalConfig::for_launch(Ok(interval_path.to_owned())) else {
+            return false;
+        };
         config.probe = Some(probe);
         start_monitor(cx, Some(config), start_live)
     })
@@ -571,6 +612,22 @@ fn main() -> ExitCode {
             eprintln!("Mactivity: 지원하지 않는 실행 인자입니다.");
             return ExitCode::from(2);
         }
+    };
+    // Decide ownership before creating the native app, menus or consent listener.
+    let config = match mode {
+        Launch::Live => match IntervalConfig::load_live(preferences::default_path()) {
+            Ok(config) => Some(config),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                eprintln!("Mactivity: 다른 인스턴스가 설정을 사용 중입니다.");
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("Mactivity 설정을 열 수 없습니다: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        #[cfg(debug_assertions)]
+        Launch::Fixture(_) | Launch::KitShell => None,
     };
     let status = Rc::new(Cell::new(ExitCode::SUCCESS));
     let result = status.clone();
@@ -602,30 +659,15 @@ fn main() -> ExitCode {
         if let Some(consent) = consent {
             cx.set_global(consent);
         }
-        if !launch(cx, mode, |cx| {
-            let restored =
-                cx.background_spawn(async { IntervalConfig::load(preferences::default_path()) });
-            let result = result.clone();
-            cx.spawn(async move |cx| {
-                let config = restored.await;
-                cx.update(|cx| {
-                    if start_monitor(cx, Some(config), LiveFeed::start) {
-                        #[cfg(not(debug_assertions))]
-                        if let Some(updater) = updater::Updater::load() {
-                            cx.on_action(move |_: &CheckForUpdates, _| updater.check());
-                            cx.set_menus(menus(true, true));
-                        }
-                    } else {
-                        result.set(ExitCode::FAILURE);
-                        cx.quit();
-                    }
-                });
-            })
-            .detach();
-            true
-        }) {
+        let launched = launch(cx, mode, |cx| start_monitor(cx, config, LiveFeed::start));
+        if !launched {
             result.set(ExitCode::FAILURE);
             cx.quit();
+        }
+        #[cfg(not(debug_assertions))]
+        if launched && let Some(updater) = updater::Updater::load() {
+            cx.on_action(move |_: &CheckForUpdates, _| updater.check());
+            cx.set_menus(menus(true, true));
         }
     });
     status.get()
@@ -836,7 +878,7 @@ mod tests {
                 window
                     .try_find("view-title")
                     .and_then(|title| title.label().map(str::to_owned)),
-                Some("Dashboard".into()),
+                Some("대시보드".into()),
                 "ordinary launch must show Dashboard before the first sample"
             );
             assert!(window.find("sample-status").visible());
@@ -853,10 +895,9 @@ mod tests {
 
         let mut stream = FixtureStream::new(FixtureKind::Cpu40);
         let start = Instant::now();
-        for (second, cpu, ram, history) in [
-            (0, "40%", "50%", "1개 측정점"),
-            (1, "42%", "51%", "2개 측정점"),
-        ] {
+        for (second, cpu, ram, history) in
+            [(0, "40%", "50%", "측정 1회"), (1, "42%", "51%", "측정 2회")]
+        {
             let stamp = Stamp {
                 at: start + Duration::from_secs(second),
                 epoch: 0,
@@ -906,6 +947,31 @@ mod tests {
                 eprintln!("remove isolated interval directory: {error}");
             }
         }
+    }
+
+    #[test]
+    fn initial_interval_read_rejects_directory_replacement_after_lock() {
+        use std::fs;
+
+        let sandbox = IntervalSandbox::new();
+        let directory = sandbox.0.join("preferences");
+        let path = directory.join("interval-ms");
+        fs::create_dir(&directory).unwrap();
+        fs::write(&path, b"2000").unwrap();
+        let owner = crate::runtime::diagnosis::Prepared::open(&directory).unwrap();
+
+        fs::rename(&directory, sandbox.0.join("original")).unwrap();
+        fs::create_dir(&directory).unwrap();
+        fs::write(&path, b"500").unwrap();
+        let replacement = super::IntervalConfig::for_launch(Ok(path.clone())).unwrap();
+        assert_eq!(replacement.interval.as_millis(), 500);
+
+        let config = super::IntervalConfig::load_opened(Ok((path, owner)));
+        assert_eq!(
+            config.interval,
+            mactivity::sampling::SampleInterval::default(),
+            "the initial interval must fall back instead of reading the replacement"
+        );
     }
 
     fn open_with_interval_path(
@@ -970,6 +1036,7 @@ mod tests {
             cx.update_window(handle, |_, window, cx| {
                 window.press("cmd-,", cx);
                 assert!(window.find("interval-settings").visible());
+                assert_eq!(window.find("view-title").label(), Some("설정"));
                 window.click(choice.clone(), cx);
                 assert_eq!(window.find(choice.clone()).selected(), Some(true));
                 window.click(choice, cx);
@@ -1001,7 +1068,7 @@ mod tests {
             cx.run_until_parked();
             cx.update_window(handle, |_, window, cx| {
                 window.press("cmd-1", cx);
-                assert_eq!(window.find("view-title").label(), Some("Dashboard"));
+                assert_eq!(window.find("view-title").label(), Some("대시보드"));
                 assert_interval(window, milliseconds);
             })
             .unwrap();

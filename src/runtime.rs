@@ -12,14 +12,14 @@ use crate::{
     DashboardOpener, IntervalConfig,
     dashboard::{DashboardEvent, DashboardView},
     dashboard_model::WindowState,
-    live::{LiveBinding, LiveFeed, SharedSample},
+    live::{Interruption, LiveBinding, LiveFeed, SharedSample},
     open_dashboard_at,
 };
 pub(crate) use consent::ConsentBootstrap;
 use gpui_kit::{AnyWindowHandle, App, BorrowAppContext, Entity, Global, Subscription, WeakEntity};
 use interval::Persistence;
 use mactivity::sampling::SampleInterval;
-use std::{io, sync::Arc};
+use std::io;
 
 struct Dashboard {
     handle: AnyWindowHandle,
@@ -36,6 +36,7 @@ pub(crate) struct MonitorSession {
     browsing: WindowState,
     resident: resident::Resident,
     latest: Option<SharedSample>,
+    interruption: Option<Interruption>,
     interval: SampleInterval,
     persistence: Option<io::Result<Persistence>>,
     diagnosis: Option<io::Result<gpui_kit::Task<()>>>,
@@ -52,13 +53,16 @@ impl Global for MonitorSession {}
 impl MonitorSession {
     pub(crate) fn bind(feed: LiveFeed, mut config: Option<IntervalConfig>, cx: &mut App) -> Self {
         let binding = feed.bind_app(cx, |update, cx| {
+            if !Self::accepts_command(cx) {
+                return;
+            }
             cx.update_global::<Self, _>(|monitor, cx| {
-                monitor.latest = update.into_sample();
+                (monitor.latest, monitor.interruption) = match update {
+                    Ok(update) => (update.into_sample(), None),
+                    Err(reason) => (None, Some(reason)),
+                };
                 if let Some(view) = monitor.view() {
-                    view.update(cx, |view, cx| match &monitor.latest {
-                        Some(sample) => view.update_snapshot(Arc::clone(sample), cx),
-                        None => view.clear_snapshot(cx),
-                    });
+                    view.update(cx, |view, cx| monitor.present(view, cx));
                 }
             });
             Self::refresh_resident(cx);
@@ -126,6 +130,7 @@ impl MonitorSession {
             dashboard: None,
             browsing: WindowState::default(),
             latest: None,
+            interruption: None,
             interval: config.as_ref().map(|c| c.interval).unwrap_or_default(),
             persistence: config.map(Persistence::start),
             save_failed: false,
@@ -171,10 +176,7 @@ impl MonitorSession {
             monitor.resident.menu.dashboard_restored();
             view.update(cx, |view, cx| {
                 view.share_browsing_with(&monitor.browsing);
-                view.report_menu(monitor.menu_settings(), cx);
-                if let Some(sample) = monitor.latest() {
-                    view.update_snapshot(Arc::clone(sample), cx);
-                }
+                monitor.present(view, cx);
                 view.report_save(interval, monitor.save_failed, cx);
             });
         });
@@ -203,10 +205,7 @@ impl MonitorSession {
             }
             DashboardEvent::MenuChanged(change) => Self::change_menu(change, cx),
             DashboardEvent::ConsentChanged(change) => Self::change_consent(change, cx),
-            DashboardEvent::SettingsOpened => {
-                Self::settings_opened(cx);
-                Self::refresh_consent(cx);
-            }
+            DashboardEvent::SettingsOpened => Self::refresh_consent(cx),
             #[cfg(all(test, debug_assertions))]
             DashboardEvent::ActivityChanged(_) => {}
         }

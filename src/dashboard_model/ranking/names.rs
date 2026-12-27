@@ -70,7 +70,7 @@ impl AppNames {
         // already published identity when a later namesake arrives.
         for (sort_name, arrivals) in newcomers {
             let numbered = arrivals.len() > 1
-                || matches!(sort_name.as_ref(), "system" | "unassigned")
+                || matches!(sort_name.as_ref(), "시스템" | "기타")
                 || self.groups.contains_key(&sort_name);
             for owner in arrivals {
                 let slot = match owner {
@@ -140,7 +140,7 @@ fn display_name(owner: &Owner) -> &str {
             .and_then(|name| name.to_str())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or("App"),
-        Owner::System => "System",
-        Owner::Unassigned => "Unassigned",
+        Owner::System => "시스템",
+        Owner::Unassigned => "기타",
     }
 }

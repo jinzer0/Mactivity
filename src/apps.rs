@@ -81,20 +81,21 @@ fn classify(path: &Path, mut executable: impl FnMut(&Path) -> Option<String>) ->
     }
 }
 
-fn bracket<T>(
+fn bracket<T, N>(
     pid: i32,
-    mut identity: impl FnMut() -> Result<ProcessId, Missing>,
+    mut identity: impl FnMut() -> Result<(ProcessId, N), Missing>,
     read: impl FnOnce(ProcessId) -> T,
-) -> Result<T, Missing> {
-    let before = identity()?;
+) -> Result<(T, N), Missing> {
+    let (before, _) = identity()?;
     if before.pid != pid {
         return Err(Missing::Stale);
     }
     let payload = read(before);
-    if identity()? != before {
+    let (after, name) = identity()?;
+    if after != before {
         return Err(Missing::Stale);
     }
-    Ok(payload)
+    Ok((payload, name))
 }
 
 #[derive(Clone)]
@@ -108,7 +109,7 @@ struct Member {
 mod native {
     use super::*;
     use std::{
-        ffi::{CStr, OsString, c_void},
+        ffi::{CStr, OsStr, OsString, c_void},
         mem::{MaybeUninit, size_of},
         os::unix::ffi::{OsStrExt, OsStringExt},
         ptr,
@@ -149,7 +150,7 @@ mod native {
         Err(Missing::Unavailable) // churn; never call a truncated list complete
     }
 
-    fn identity(pid: i32) -> Result<(ProcessId, OsString), Missing> {
+    fn identity(pid: i32) -> Result<(ProcessId, impl FnOnce() -> PathBuf), Missing> {
         let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
         let bytes = size_of::<libc::proc_bsdinfo>() as i32;
         // SAFETY: flavor matches the writable output type and byte count.
@@ -177,35 +178,49 @@ mod native {
             .and_then(|s| s.checked_add(info.pbi_start_tvusec))
             .filter(|s| *s > 0 && info.pbi_start_tvusec < 1_000_000)
             .ok_or(Missing::Unavailable)?;
-        let name = if info.pbi_name[0] != 0 {
-            &info.pbi_name[..]
-        } else {
-            &info.pbi_comm[..]
-        };
         Ok((
             ProcessId {
                 pid: info.pbi_pid as i32,
                 start_unix_micros: start,
             },
-            OsString::from_vec(
-                name.iter()
-                    .take_while(|b| **b != 0)
-                    .map(|b| *b as u8)
-                    .collect(),
-            ),
+            // Only the closing identity can supply a label for an inaccessible path.
+            move || fallback_name(&info.pbi_name, &info.pbi_comm),
         ))
     }
-    fn path(pid: i32) -> Result<PathBuf, Missing> {
-        let mut out = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+
+    fn fallback_name(name: &[i8], comm: &[i8]) -> PathBuf {
+        let field = if name.first() == Some(&0) { comm } else { name };
+        let bytes = field.split(|b| *b == 0).next().unwrap_or_default();
+        PathBuf::from(OsString::from_vec(
+            bytes.iter().map(|b| b.cast_unsigned()).collect(),
+        ))
+    }
+
+    #[test]
+    fn fallback_preserves_raw_name_or_full_unterminated_command() {
+        let comm = [65; libc::MAXCOMLEN];
+        assert_eq!(
+            fallback_name(&[66, -1, 0, 67], &comm)
+                .as_os_str()
+                .as_bytes(),
+            b"B\xff"
+        );
+        assert_eq!(
+            fallback_name(&[0, 67], &comm).as_os_str().as_bytes(),
+            &[b'A'; libc::MAXCOMLEN]
+        );
+    }
+
+    const PATH_BYTES: usize = libc::PROC_PIDPATHINFO_MAXSIZE as usize;
+
+    fn path(pid: i32, out: &mut [u8; PATH_BYTES]) -> Result<&Path, Missing> {
         // SAFETY: fixed writable path buffer, sized as required by libproc.
         let n = unsafe { libc::proc_pidpath(pid, out.as_mut_ptr().cast(), out.len() as u32) };
         if n <= 0 {
             return Err(error());
         }
-        let name = CStr::from_bytes_until_nul(&out).map_err(|_| Missing::Unavailable)?;
-        Ok(PathBuf::from(OsString::from_vec(
-            name.to_bytes().to_owned(),
-        )))
+        let name = CStr::from_bytes_until_nul(out).map_err(|_| Missing::Unavailable)?;
+        Ok(Path::new(OsStr::from_bytes(name.to_bytes())))
     }
 
     pub(super) fn cores() -> Result<u32, Missing> {
@@ -300,21 +315,17 @@ mod native {
         tb: Option<(u32, u32)>,
         metadata: &mut HashMap<PathBuf, Option<String>>,
     ) -> Result<Member, Missing> {
-        let mut fallback = OsString::new();
-        let (image, counters) = bracket(
+        let ((image, counters), fallback) = bracket(
             pid,
-            || {
-                identity(pid).map(|(id, name)| {
-                    fallback = name;
-                    id
-                })
-            },
+            || identity(pid),
             |id| {
-                let first = path(pid);
+                let mut out = [0; PATH_BYTES];
+                let first = path(pid, &mut out).map(Path::to_owned);
                 let counts = counters(id, stamp, usage(pid), tb);
-                let second = path(pid);
+                out.fill(0);
+                let second = path(pid, &mut out);
                 (
-                    if first == second {
+                    if first.as_deref() == second.as_deref() {
                         Ok(first)
                     } else {
                         Err(Missing::Stale)
@@ -325,7 +336,7 @@ mod native {
         )?;
         let (image, path_error) = match image? {
             Ok(path) => (path, None),
-            Err(reason) => (PathBuf::from(fallback), Some(reason)),
+            Err(reason) => (fallback(), Some(reason)),
         };
         let owner = if counters.id.pid == 0 {
             Owner::System // reserved kernel process, only after verifying its instance
@@ -1673,8 +1684,8 @@ mod tests {
     fn identity_brackets_payload_and_rejects_races() {
         use std::cell::Cell;
         for (end, expected) in [
-            (Ok(id(7, 1)), Ok(23)),
-            (Ok(id(7, 2)), Err(Missing::Stale)),
+            (Ok((id(7, 1), "after")), Ok((23, "after"))),
+            (Ok((id(7, 2), "after")), Err(Missing::Stale)),
             (
                 Err(Missing::PermissionDenied),
                 Err(Missing::PermissionDenied),
@@ -1684,7 +1695,7 @@ mod tests {
             let result = bracket(
                 7,
                 || match step.replace(step.get() + 1) {
-                    0 => Ok(id(7, 1)),
+                    0 => Ok((id(7, 1), "before")),
                     2 => end,
                     _ => panic!("read outside identity bracket"),
                 },

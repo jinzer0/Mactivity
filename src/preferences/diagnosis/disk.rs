@@ -1,12 +1,14 @@
 mod record;
 
-use super::{DiagnosisPreferences, MAX_SUMMARIES, MenuMetric, SpikeSummary, invalid};
+use super::{DiagnosisPreferences, MAX_SUMMARIES, MenuMetric, SpikeSummary, StoreFailure, invalid};
 use crate::preferences::replace_contents;
 use record::{RECORD_FIXED, RECORD_MAX, decode, encode};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -14,6 +16,7 @@ const SETTINGS: &str = "diagnosis-v1";
 const SUMMARIES: &str = "spikes-v1";
 const SETTINGS_TEMP: &str = ".diagnosis-v1.tmp";
 const SUMMARIES_TEMP: &str = ".spikes-v1.tmp";
+const PENDING_OFF: &str = ".diagnosis-v1.pending-off";
 const SETTINGS_TAG: [u8; 4] = *b"MDP\x01";
 const SUMMARIES_TAG: [u8; 4] = *b"MDS\x01";
 const HEADER: usize = 8; // Tag/version followed by a little-endian u32 byte length.
@@ -21,32 +24,117 @@ const SETTINGS_LEN: usize = 2;
 const SUMMARIES_MAX: usize = MAX_SUMMARIES * (2 + RECORD_MAX);
 
 pub(super) struct Disk {
-    directory: PathBuf,
+    directory: Directory,
     #[cfg(test)]
     pub(super) probe: Option<super::WriteProbe>,
 }
 
+#[derive(Clone)]
+pub(super) struct Directory {
+    path: PathBuf,
+    root: PathBuf,
+}
+
+impl Directory {
+    fn path(&self, name: &str) -> io::Result<PathBuf> {
+        let current = fs::metadata(&self.path)?;
+        let root = fs::metadata(&self.root)?;
+        if (current.dev(), current.ino()) != (root.dev(), root.ino()) {
+            return Err(io::Error::other("diagnosis directory replaced"));
+        }
+        Ok(self.root.join(name))
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        match fs::remove_file(self.path(name)?) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(super) fn mark_record_opt_out(&self) -> io::Result<()> {
+        // Presence is the entire intent. A single metadata operation is enough
+        // for process exit; no summary writer, data write or fsync to wait for.
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(self.path(PENDING_OFF)?)
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn record_opt_out_pending(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(self.path(PENDING_OFF)?) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn finish_record_opt_out(&self) -> io::Result<()> {
+        self.remove(PENDING_OFF)
+    }
+}
+
 pub(super) enum SettingsError {
     Save(io::Error),
+    Removed(io::Error),
     AfterSave(io::Error),
 }
 
 impl Disk {
     pub(super) fn new(directory: &Path) -> Self {
         Self {
-            directory: directory.to_owned(),
+            directory: Directory {
+                path: directory.to_owned(),
+                root: directory.to_owned(),
+            },
             #[cfg(test)]
             probe: None,
         }
     }
 
+    /// Lock the directory itself: every data file can be replaced or removed.
+    /// Closing the last handle (including on process death) releases the lock.
+    pub(super) fn claim(&mut self) -> io::Result<File> {
+        fs::create_dir_all(&self.directory.path)?;
+        let directory = File::open(&self.directory.path)?;
+        directory.try_lock()?;
+        let locked = directory.metadata()?;
+        // macOS resolves /.vol by identity. A rename between the check and
+        // staging, cleanup or commit cannot redirect I/O to the new owner.
+        self.directory.root = PathBuf::from(format!("/.vol/{}/{}", locked.dev(), locked.ino()));
+        let root = fs::metadata(&self.directory.root)?;
+        if (root.dev(), root.ino()) != (locked.dev(), locked.ino()) {
+            return Err(io::Error::other(
+                "cannot resolve locked diagnosis directory",
+            ));
+        }
+        Ok(directory)
+    }
+
+    pub(super) const fn directory(&self) -> &Directory {
+        &self.directory
+    }
+
+    pub(super) fn clean_staging(&self) -> io::Result<()> {
+        self.directory
+            .remove(SUMMARIES_TEMP)
+            .and(self.directory.remove(SETTINGS_TEMP))
+    }
+
     pub(super) fn load_settings(&self) -> io::Result<DiagnosisPreferences> {
-        // A process that died before rename must not leave a private second copy.
-        remove(&self.directory.join(SUMMARIES_TEMP))?;
-        remove(&self.directory.join(SETTINGS_TEMP))?;
-        let path = self.directory.join(SETTINGS);
+        Ok(self.load_saved_settings()?.unwrap_or_default())
+    }
+
+    fn load_saved_settings(&self) -> io::Result<Option<DiagnosisPreferences>> {
+        let path = self.directory.path(SETTINGS)?;
         let Some((mut file, len)) = open(&path, SETTINGS_TAG, SETTINGS_LEN)? else {
-            return Ok(DiagnosisPreferences::default());
+            return Ok(None);
         };
         if len != SETTINGS_LEN {
             return Err(invalid("invalid diagnosis preferences length"));
@@ -55,7 +143,7 @@ impl Disk {
         if flags & !0b111 != 0 {
             return Err(invalid("unknown diagnosis preference flags"));
         }
-        Ok(DiagnosisPreferences {
+        Ok(Some(DiagnosisPreferences {
             show_menu: flags & 0b001 != 0,
             notify: flags & 0b010 != 0,
             record_spikes: flags & 0b100 != 0,
@@ -65,7 +153,7 @@ impl Disk {
                 2 => MenuMetric::Power,
                 _ => return Err(invalid("unknown menu metric")),
             },
-        })
+        }))
     }
 
     pub(super) fn apply_settings(
@@ -83,24 +171,41 @@ impl Disk {
             ..preferences
         };
         let off = self.save_settings(disabled).map_err(|error| {
+            if matches!(self.load_saved_settings(), Ok(Some(saved)) if !saved.record_spikes) {
+                return SettingsError::Save(error);
+            }
             // If replacement is unavailable, removing stale consent is still
             // safer than leaving it enabled. Do not report the save as success.
-            match remove(&self.directory.join(SETTINGS)) {
-                Ok(()) => error,
-                Err(fallback) => io::Error::new(
+            match self.directory.remove(SETTINGS) {
+                Ok(()) => SettingsError::Removed(error),
+                Err(fallback) => SettingsError::Save(io::Error::new(
                     error.kind(),
                     format!("{error}; could not remove stale diagnosis preferences: {fallback}"),
-                ),
+                )),
             }
         });
         let erased = self.erase();
-        off.map_err(SettingsError::Save)?;
+        off?;
         erased.map_err(SettingsError::AfterSave)?;
         if preferences.record_spikes {
             self.save_settings(preferences)
                 .map_err(SettingsError::AfterSave)?;
         }
         Ok(())
+    }
+
+    pub(super) fn recover_record_opt_out(&self) -> io::Result<()> {
+        let off = self.load_settings().and_then(|saved| {
+            if saved.record_spikes {
+                self.save_settings(DiagnosisPreferences {
+                    record_spikes: false,
+                    ..saved
+                })?;
+            }
+            Ok(())
+        });
+        // A recovery attempt must not remove unrelated saved preferences.
+        off.and(self.erase()).and(self.clean_staging())
     }
 
     fn save_settings(&self, preferences: DiagnosisPreferences) -> io::Result<()> {
@@ -119,9 +224,24 @@ impl Disk {
         self.replace((SETTINGS, SETTINGS_TEMP), &contents)
     }
 
-    pub(super) fn load_summaries(&self, now: SystemTime) -> io::Result<Vec<SpikeSummary>> {
-        let path = self.directory.join(SUMMARIES);
-        let Some((mut file, mut remaining)) = open(&path, SUMMARIES_TAG, SUMMARIES_MAX)? else {
+    pub(super) fn reload_summaries(
+        &self,
+        now: SystemTime,
+    ) -> Result<Vec<SpikeSummary>, StoreFailure> {
+        self.clean_staging()
+            .map_err(|error| StoreFailure::Access(Arc::new(error)))?;
+        self.load_summaries(now)
+    }
+
+    pub(super) fn load_summaries(
+        &self,
+        now: SystemTime,
+    ) -> Result<Vec<SpikeSummary>, StoreFailure> {
+        let access_failure = |error| StoreFailure::Access(Arc::new(error));
+        let path = self.directory.path(SUMMARIES).map_err(access_failure)?;
+        let Some((mut file, mut remaining)) =
+            open(&path, SUMMARIES_TAG, SUMMARIES_MAX).map_err(access_failure)?
+        else {
             return Ok(Vec::new());
         };
         let mut records = Vec::new();
@@ -129,15 +249,19 @@ impl Disk {
         let mut record = [0; RECORD_MAX];
         while remaining != 0 {
             if remaining < 2 || count == MAX_SUMMARIES {
-                return Err(invalid("invalid spike record count or truncated length"));
+                return Err(access_failure(invalid(
+                    "invalid spike record count or truncated length",
+                )));
             }
-            let size = usize::from(u16::from_le_bytes(read_array(&mut file)?));
+            let size = usize::from(u16::from_le_bytes(
+                read_array(&mut file).map_err(access_failure)?,
+            ));
             remaining -= 2;
             if !(RECORD_FIXED..=RECORD_MAX).contains(&size) || size > remaining {
-                return Err(invalid("invalid spike record length"));
+                return Err(access_failure(invalid("invalid spike record length")));
             }
-            read_exact(&mut file, &mut record[..size])?;
-            let decoded = decode(&record[..size])?;
+            read_exact(&mut file, &mut record[..size]).map_err(access_failure)?;
+            let decoded = decode(&record[..size]).map_err(access_failure)?;
             if decoded.retained_at(now) {
                 records.push(decoded);
             }
@@ -145,7 +269,8 @@ impl Disk {
             remaining -= size;
         }
         if records.len() != count {
-            self.save_summaries(&records)?;
+            self.save_summaries(&records)
+                .map_err(|error| StoreFailure::Write(Arc::new(error)))?;
         }
         records.sort_by_key(|summary| std::cmp::Reverse(summary.reading.first_at));
         Ok(records)
@@ -166,13 +291,13 @@ impl Disk {
     }
 
     fn replace(&self, (name, staging): (&str, &str), contents: &[u8]) -> io::Result<()> {
-        remove(&self.directory.join(staging))?;
-        replace_contents(&self.directory.join(name), contents, (staging, 0o600))
+        self.directory.remove(staging)?;
+        replace_contents(&self.directory.path(name)?, contents, (staging, 0o600))
     }
 
     pub(super) fn erase(&self) -> io::Result<()> {
-        let final_file = remove(&self.directory.join(SUMMARIES));
-        final_file.and(remove(&self.directory.join(SUMMARIES_TEMP)))
+        let final_file = self.directory.remove(SUMMARIES);
+        final_file.and(self.directory.remove(SUMMARIES_TEMP))
     }
 
     #[cfg(test)]
@@ -182,13 +307,6 @@ impl Disk {
             probe.release.recv().map_err(io::Error::other)?;
         }
         Ok(())
-    }
-}
-
-fn remove(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
     }
 }
 

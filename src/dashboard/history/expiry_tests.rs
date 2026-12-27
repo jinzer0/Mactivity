@@ -4,16 +4,20 @@ use crate::{
     live::LiveFeed,
 };
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Entity, TestAppContext, point, px, test::TestWindowExt,
+    AnyWindowHandle, App, AppContext, Entity, TestAppContext, WindowVisibility, point, px,
+    test::TestWindowExt,
 };
 use mactivity::metrics::Stamp;
-use std::{sync::Arc, time::Duration};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+
+mod gap_right;
 
 struct Chart {
     window: AnyWindowHandle,
     view: Entity<DashboardView>,
     feed: LiveFeed,
     end: Stamp,
+    oldest: SampleKey,
     first: SampleKey,
     last: SampleKey,
 }
@@ -48,7 +52,7 @@ impl Chart {
             (600, FixtureStep::Steady),
             (0, last),
         ];
-        let [_, first, last] = samples.map(|(age, step)| {
+        let [oldest, first, last] = samples.map(|(age, step)| {
             let stamp = Stamp {
                 at: end.at - Duration::from_secs(age),
                 ..end
@@ -69,6 +73,7 @@ impl Chart {
             view,
             feed,
             end,
+            oldest,
             first,
             last,
         }
@@ -79,14 +84,18 @@ impl Chart {
         cx.update_window(self.window, |_, win, cx| {
             win.render_frame(cx);
             assert!(win.find("history-chart").visible());
-            let inspection = self.view.read(cx).history.inspection.as_ref().unwrap();
-            assert_eq!(inspection.query.end, self.end);
-            let plot = &inspection.chart;
-            let plotted: Vec<_> = plot.points.iter().map(|point| point.key).collect();
-            assert_eq!(plotted, expected, "frozen chart");
-            assert_eq!(plot.keys, expected, "keyboard navigation");
+            self.check_plot(cx, expected);
         })
         .unwrap();
+    }
+
+    fn check_plot(&self, cx: &App, expected: &[SampleKey]) {
+        let inspection = self.view.read(cx).history.inspection.as_ref().unwrap();
+        assert_eq!(inspection.query.end, self.end);
+        let plot = &inspection.chart;
+        let plotted: Vec<_> = plot.points.iter().map(|point| point.key).collect();
+        assert_eq!(plotted, expected, "frozen chart");
+        assert_eq!(plot.keys, expected, "keyboard navigation");
     }
 }
 
@@ -181,4 +190,45 @@ fn diagnosis_loading_chart_expiry(cx: &mut TestAppContext) {
         assert_eq!(win.find("history-total").value(), Some("73%"));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn recovery9_hidden_chart_expiry(cx: &mut TestAppContext) {
+    let chart = Chart::open(cx, "cmd-4", FixtureStep::Rings(Some(73)));
+    chart.check(cx, &[chart.oldest, chart.first, chart.last]);
+    cx.update(|cx| {
+        assert_eq!(chart.view.read(cx).selected_history_key(), Some(chart.last));
+    });
+    let notifications = Rc::new(Cell::new(0));
+    let count = Rc::clone(&notifications);
+    let _observer = cx.update(|cx| cx.observe(&chart.view, move |_, _| count.set(count.get() + 1)));
+
+    cx.simulate_window_visibility_change(chart.window, WindowVisibility::Hidden);
+    // Drain transition effects before the first expiry at 276s + 1ns.
+    cx.executor().advance_clock(Duration::from_secs(275));
+    cx.run_until_parked();
+    notifications.set(0);
+
+    // No new publications or input: cross the 276s and 296s deadlines separately.
+    let hidden_notifications = [2, 20].map(|seconds| {
+        cx.executor().advance_clock(Duration::from_secs(seconds));
+        cx.run_until_parked();
+        notifications.replace(0)
+    });
+
+    cx.simulate_window_visibility_change(chart.window, WindowVisibility::Visible);
+    cx.run_until_parked();
+    cx.update_window(chart.window, |_, win, cx| {
+        // Inspect the restore frame without forcing a refresh.
+        assert!(win.find("history-chart").visible());
+        chart.check_plot(cx, &[chart.last]);
+        assert_eq!(chart.view.read(cx).selected_history_key(), Some(chart.last));
+        assert_eq!(win.find("history-total").value(), Some("73%"));
+    })
+    .unwrap();
+    assert_eq!(
+        hidden_notifications,
+        [0, 0],
+        "hidden chart must not refresh"
+    );
 }

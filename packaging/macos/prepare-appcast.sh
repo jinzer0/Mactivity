@@ -49,21 +49,13 @@ read_plist() {
 [ "$(read_plist CFBundleShortVersionString "$plist")" = "$version" ] || fail "Bundle version does not match the tag."
 build=$(read_plist CFBundleVersion "$plist")
 case "$build" in ''|0*|*[!0-9]*) fail "Invalid bundle build number." ;; esac
-case "$repair" in true|false) ;; *) fail "Invalid repair mode." ;; esac
+case "$repair" in
+    true) mode=repair ;;
+    false) mode=new ;;
+    *) fail "Invalid repair mode." ;;
+esac
 if [ -n "$previous" ]; then
-    versions='/rss/channel/item/*[local-name()="version"]'
-    count=$(xmllint --nonet --xpath "count($versions)" "$previous")
-    items=$(xmllint --nonet --xpath 'count(/rss/channel/item)' "$previous")
-    [ "$count" -gt 0 ] && [ "$items" -eq "$count" ] || fail "The previous appcast must have one build number per item."
-    [ "$(xmllint --nonet --xpath "count($versions[not(number(.) = number(.))])" "$previous")" = 0 ] ||
-        fail "The previous appcast contains non-numeric build numbers."
-    if [ "$repair" = true ]; then
-        [ "$(xmllint --nonet --xpath "count($versions[.='$build'])" "$previous")" = 1 ] ||
-            fail "Repair must use a build already in the previous appcast."
-    else
-        [ "$(xmllint --nonet --xpath "count($versions[number(.) >= $build])" "$previous")" = 0 ] ||
-            fail "The new build number must be higher than all previous build numbers."
-    fi
+    sh "$(dirname "$0")/check-appcast.sh" "$previous" "$build" "$mode"
 elif [ "$repair" = true ]; then
     fail "Repair requires the previous appcast."
 fi
