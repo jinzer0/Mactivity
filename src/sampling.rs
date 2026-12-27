@@ -1,5 +1,8 @@
 //! One serial collector owns mutable adapters. UI code only handles immutable snapshots.
+mod deadline;
+
 use crate::metrics::*;
+use deadline::Deadline;
 use std::{
     collections::VecDeque,
     io,
@@ -269,7 +272,7 @@ impl<T> Shared<T> {
     fn lock(&self) -> MutexGuard<'_, State<T>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn next(&self) -> Option<(Tick, Arc<Cancellation>)> {
+    fn next(&self, deadline: &Deadline) -> Option<(Tick, Arc<Cancellation>)> {
         let mut state = self.lock();
         loop {
             let at = Instant::now();
@@ -295,6 +298,12 @@ impl<T> Shared<T> {
                 Next::Wait(wait) => {
                     #[cfg(any(test, debug_assertions))]
                     state.report_decision(at.checked_add(wait));
+                    // macOS can coalesce a timed wait past the next short interval.
+                    // Keep the interruptible timeout as a fallback. A late timer
+                    // after rescheduling merely prompts another next_at check.
+                    if state.interval.duration() < Duration::from_secs(1) {
+                        deadline.arm(wait);
+                    }
                     (state, _) = self
                         .changed
                         .wait_timeout(state, wait)
@@ -324,7 +333,8 @@ impl<T: Send + Sync + 'static> Worker<T> {
         let handle = thread::Builder::new()
             .name("mactivity-sampler".into())
             .spawn(move || {
-                while let Some((tick, token)) = owner.next() {
+                let deadline = Deadline::new(Arc::downgrade(&owner));
+                while let Some((tick, token)) = owner.next(&deadline) {
                     let snapshot = collect(tick, &token);
                     let mut state = owner.lock();
                     if !token.cancelled() {
@@ -760,6 +770,41 @@ mod tests {
         h.push(base + S * 902, 902);
         h.push(base + S * 1803, 1803);
         assert_eq!(h.entries(base + S * 1803).len(), 1);
+    }
+
+    #[test]
+    fn short_deadline_cannot_override_reschedule_or_sleep() {
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::start(interval(100), move |tick, _| tx.send(tick).unwrap()).unwrap();
+        let first = rx.recv_timeout(3 * S).unwrap();
+        let second = rx.recv_timeout(3 * S).unwrap();
+        assert!(second.stamp.at - first.stamp.at >= Duration::from_millis(100));
+        assert_eq!(
+            second.window,
+            Window::Interval(Interval::between(first.stamp, second.stamp).unwrap())
+        );
+
+        worker.set_interval(interval(10_000));
+        let deadline = worker.observe_next_decision().recv_timeout(3 * S).unwrap();
+        let latest = rx.try_iter().last().unwrap_or(second);
+        assert_eq!(deadline, Some(latest.stamp.at + 10 * S));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(200)).unwrap_err(),
+            mpsc::RecvTimeoutError::Timeout
+        );
+
+        worker.sleep();
+        worker.set_interval(interval(100));
+        assert_eq!(
+            worker.observe_next_decision().recv_timeout(3 * S).unwrap(),
+            None
+        );
+        assert!(rx.try_recv().is_err());
+        worker.wake();
+        let resumed = rx.recv_timeout(3 * S).unwrap();
+        assert_ne!(latest.stamp.epoch, resumed.stamp.epoch);
+        assert_eq!(resumed.window, Window::Point(resumed.stamp));
+        worker.shutdown().unwrap();
     }
 
     #[test]
