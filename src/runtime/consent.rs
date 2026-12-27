@@ -9,7 +9,7 @@ use super::{MonitorSession, diagnosis::Prepared};
 use crate::{
     dashboard::{ConsentChange, ConsentSettings},
     live::LiveSession,
-    preferences::diagnosis::{AlertOptOut, DiagnosisSnapshot, StoreStatus},
+    preferences::diagnosis::{AlertOptOut, DiagnosisSnapshot, StoreFailure, StoreStatus},
 };
 use alerts::{AlertDelivery, AuthorizationCheck};
 use gpui_kit::App;
@@ -43,54 +43,66 @@ impl Consent {
     }
 
     fn settings(&self, snapshot: Option<&DiagnosisSnapshot>) -> ConsentSettings {
+        const RECORDING_STOPPED: &str = "기록 중지 · 재개하려면 앱 재시작";
+
+        let snapshot = snapshot.filter(|state| state.settings_loaded);
         let record = snapshot.map(|snapshot| snapshot.preferences.record_spikes);
         let opt_out = snapshot.map(|snapshot| &snapshot.alert_opt_out);
         let feedback = match snapshot.map(|snapshot| &snapshot.status) {
-            None => "저장소를 열지 못했습니다. 앱을 다시 열어 확인하세요.",
-            Some(_) if self.record_failed => {
-                "저장 또는 삭제에 실패했습니다. 기록을 중지했습니다. ‘기록 삭제’로 다시 시도하세요."
+            None => "저장 불가 · 앱 다시 열기",
+            Some(_) if snapshot.is_some_and(|state| state.recording_restart_risk) => {
+                "저장 실패 · 재실행 시 기록이 켜질 수 있음"
             }
-            Some(StoreStatus::Saving) => "요약 설정 또는 삭제를 적용하고 있습니다.",
-            Some(StoreStatus::Failed(error)) => {
+            Some(_) if self.record_failed => "변경 실패 · 다시 시도",
+            Some(StoreStatus::Saving) if snapshot.is_some_and(|state| state.recording_stopped) => {
+                "기록 중지 · 저장 중"
+            }
+            Some(StoreStatus::Saving) => "저장 중",
+            Some(StoreStatus::Ready | StoreStatus::Failed(_))
+                if snapshot.is_some_and(|state| state.summaries_restored) =>
+            {
+                RECORDING_STOPPED
+            }
+            Some(StoreStatus::Failed(StoreFailure::Write(error))) => {
                 if error.kind() == std::io::ErrorKind::PermissionDenied {
-                    "파일 권한으로 저장 또는 삭제에 실패했습니다. 권한을 확인한 뒤 ‘기록 삭제’를 다시 시도하세요."
+                    "기록 중지 · 저장 실패 · 쓰기 권한 확인"
                 } else {
-                    "저장 또는 삭제에 실패했습니다. 기록을 중지했습니다. ‘기록 삭제’로 다시 시도하세요."
+                    "기록 중지 · 저장 실패 · 앱 다시 열기"
                 }
             }
             Some(StoreStatus::Ready)
                 if record == Some(true)
-                    && snapshot.is_some_and(|snapshot| snapshot.recording.is_none())
-                    && !matches!(opt_out, Some(AlertOptOut::Ready) | None) =>
+                    && snapshot.is_some_and(|snapshot| snapshot.recording.is_none()) =>
             {
-                "알림 끄기가 저장될 때까지 새 요약 기록을 중지했습니다."
+                match opt_out {
+                    Some(AlertOptOut::Saving(_)) => "기록 중지",
+                    Some(AlertOptOut::Failed { .. }) => {
+                        "기록 중지 · 알림 끄기 설정을 다시 저장하세요."
+                    }
+                    Some(AlertOptOut::Ready) => RECORDING_STOPPED,
+                    None => "",
+                }
             }
-            Some(StoreStatus::Ready) if record == Some(true) => {
-                "새 급등 요약만 이 Mac에 저장합니다."
+            Some(StoreStatus::Failed(StoreFailure::Access(_))) => {
+                "기록 중지 · 요약 접근 실패 · 앱 다시 열기"
             }
-            Some(StoreStatus::Ready) => "요약 저장 꺼짐",
+            Some(StoreStatus::Ready) => "",
         };
         let (alert_feedback, retry_opt_out) = match opt_out {
-            Some(AlertOptOut::Saving(_)) => (
-                "이 실행에서 알림을 중지했습니다. 끄기를 저장하고 있습니다.",
-                false,
-            ),
+            Some(AlertOptOut::Saving(_)) => ("알림 꺼짐 · 저장 중", false),
             Some(AlertOptOut::Failed {
                 restart_risk: true, ..
-            }) => (
-                "이 실행에서는 알림을 보내지 않습니다. 끄기 저장에 실패해 앱을 다시 실행하면 알림이 켜질 수 있습니다.",
-                true,
-            ),
+            }) => ("저장 실패 · 재실행 시 켜질 수 있음", true),
             Some(AlertOptOut::Failed {
                 restart_risk: false,
                 ..
-            }) => (
-                "이 실행에서는 알림을 보내지 않습니다. 앞선 저장 실패를 확인하려면 알림 끄기를 다시 저장하세요.",
-                true,
-            ),
+            }) => ("저장 실패", true),
             Some(AlertOptOut::Ready) | None => (
-                self.alert
-                    .feedback(&self.platform, self.notify, self.notify_failed),
+                self.alert.feedback(
+                    &self.platform,
+                    self.notify,
+                    self.notify_failed || snapshot.is_some_and(|s| s.notify_save_failed),
+                ),
                 false,
             ),
         };
@@ -221,7 +233,11 @@ impl MonitorSession {
         if let Some(view) = monitor.view() {
             let snapshot = monitor.binding.session().diagnosis().ok();
             let settings = monitor.consent.settings(snapshot.as_ref());
-            view.update(cx, |view, cx| view.report_consent(settings, cx));
+            let menu = monitor.menu_settings(snapshot.as_ref().is_some_and(|s| s.menu_save_failed));
+            view.update(cx, |view, cx| {
+                view.report_consent(settings, cx);
+                view.report_menu(menu, cx);
+            });
         }
     }
 }

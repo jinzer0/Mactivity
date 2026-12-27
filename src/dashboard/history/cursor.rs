@@ -96,41 +96,56 @@ impl DashboardView {
 
 impl Inspection {
     pub(super) fn cursor_x(&self) -> Option<f32> {
+        self.cursor().map(|(x, _)| x)
+    }
+
+    pub(super) fn cursor(&self) -> Option<(f32, Option<SampleKey>)> {
         match (&self.selection, self.query.target) {
-            (Some(Selection::Found { x, .. }), _) => Some(*x as f32),
-            (None | Some(Selection::Gap), Target::Cursor(at)) => Some(
-                (1. - self
-                    .query
-                    .end
-                    .at
-                    .saturating_duration_since(at.at)
-                    .as_secs_f64()
-                    / self.query.span.as_secs_f64())
-                .clamp(0., 1.) as f32,
-            ),
+            (Some(Selection::Found { sample, x, .. }), _) => Some((*x as f32, Some(sample.key()))),
+            (None | Some(Selection::Gap), Target::Cursor(at)) => {
+                let x = (1.
+                    - self
+                        .query
+                        .end
+                        .at
+                        .saturating_duration_since(at.at)
+                        .as_secs_f64()
+                        / self.query.span.as_secs_f64())
+                .clamp(0., 1.) as f32;
+                Some((x, None))
+            }
             (None, Target::Sample(key)) => self
                 .chart
                 .points
                 .iter()
                 .find(|p| p.key == key)
-                .map(|p| p.x as f32),
+                .map(|p| (p.x as f32, Some(key))),
             _ => None,
         }
     }
 
     fn adjacent(&self, forward: bool, selected: Option<SampleKey>) -> Option<SampleKey> {
-        let anchor = match self.query.target {
-            Target::Sample(key) if self.selection.is_none() => Some(key),
+        let keys = &self.chart.keys;
+        let anchor = match (&self.selection, self.query.target) {
+            (Some(Selection::Expired), Target::Sample(key)) => Some(key),
+            (Some(Selection::Expired), Target::Cursor(at)) => {
+                return self.chart.adjacent_observation(at, forward);
+            }
+            (None, Target::Sample(key)) if keys.contains(&key) => Some(key),
             _ => selected,
         };
-        let keys = &self.chart.keys;
-        if let Some(index) = anchor.and_then(|key| keys.iter().position(|k| *k == key)) {
-            let next = if forward {
-                index.checked_add(1)?
+        if let Some(anchor) = anchor {
+            // Expiry follows observation time; arrows follow publication order.
+            let index = if forward {
+                keys.partition_point(|key| key.sequence() <= anchor.sequence())
             } else {
-                index.checked_sub(1)?
+                keys.partition_point(|key| key.sequence() < anchor.sequence())
+                    .checked_sub(1)?
             };
-            return keys.get(next).copied();
+            return keys
+                .get(index)
+                .copied()
+                .filter(|key| key.epoch() == anchor.epoch());
         }
         let x = f64::from(self.cursor_x()?);
         if forward {

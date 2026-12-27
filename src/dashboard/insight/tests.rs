@@ -99,8 +99,15 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
         assert!(window.find("gpu-app-unsupported").visible());
         assert_eq!(window.find("gpu-device-usage").value(), Some("24%"));
         window.click(BROWSER, cx);
+        assert!(window.within(BROWSER).try_find("app-metric").is_none());
         assert!(window.try_find("app-resource-trend").is_none());
         assert!(window.find("app-total-cpu").visible());
+        window.click(HELPER, cx);
+        assert!(window.within(HELPER).try_find("app-metric").is_none());
+        assert_eq!(
+            window.find("selected-process").label(),
+            Some("Renderer Helper · PID 102")
+        );
         window.press("cmd-2", cx);
         window.press("cmd-f", cx);
         window.press("cmd-a", cx);
@@ -126,7 +133,7 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
                 .contains("PID 102")
         );
         window.press("down", cx);
-        assert_eq!(window.find("process-inspector").label(), Some("Unassigned"));
+        assert_eq!(window.find("process-inspector").label(), Some("기타"));
         window.press("up", cx);
         assert_eq!(window.find(BROWSER).focused(), Some(true));
         window.click(HELPER, cx);
@@ -147,12 +154,14 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
             match step {
                 FixtureStep::DeniedHelper => {
                     let total = window.find("app-total-cpu");
-                    assert!(total.value().unwrap().contains("20%"));
-                    assert!(total.value().unwrap().contains("권한"));
-                    assert!(label.contains("PID 102") && label.contains("권한"));
+                    assert_eq!(total.value(), Some("20% · 일부 측정: 권한 없음"));
+                    let status = window.find("app-total-status");
+                    assert!(status.visible());
+                    assert_eq!(status.label(), Some("일부 측정 · 권한 없음"));
+                    assert_eq!(label, "Renderer Helper · PID 102 · — · 권한 없음");
                 }
                 FixtureStep::Gap => {
-                    assert!(label.contains("측정할 수 없음"));
+                    assert!(label.contains("측정 불가"));
                     assert!(window.try_find("app-total-cpu").is_none());
                 }
                 FixtureStep::ExitAndReuse => {

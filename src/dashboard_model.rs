@@ -16,11 +16,13 @@ use std::{
 pub mod history;
 use history::{HistoricalSample, HistoryIndex, Insights, LoadTracker, SampleKey};
 mod ranking;
-use ranking::AppNames;
+mod trends;
 pub use ranking::{
     AppIdentity, AppLowerBound, AppRanking, LeaderStatus, ProcessSelection, RankedApp, SortMode,
     WindowState,
 };
+use ranking::{AppNames, AppRankings};
+use trends::{AppTrends, TransferTrends};
 
 pub const TRACE_SPAN: Duration = Duration::from_secs(60);
 /// Maximum age at publication, independent of the requested sampling interval.
@@ -152,6 +154,10 @@ impl RingPresentation {
             (
                 RingBand::Normal | RingBand::Caution | RingBand::High,
                 Observation::Measured(value),
+            ) if value > 0. && value < 0.5 => compact(value, "%"),
+            (
+                RingBand::Normal | RingBand::Caution | RingBand::High,
+                Observation::Measured(value),
             ) => format!("{:.0}%", value.round()),
             _ => "\u{2014}".into(),
         }
@@ -160,29 +166,30 @@ impl RingPresentation {
 
 pub const fn missing_text(reason: Missing) -> &'static str {
     match reason {
-        Missing::Pending => "\u{ce21}\u{c815} \u{b300}\u{ae30} \u{c911}",
-        Missing::Unavailable => "\u{ce21}\u{c815}\u{d560} \u{c218} \u{c5c6}\u{c74c}",
-        Missing::Unsupported => {
-            "\u{c9c0}\u{c6d0}\u{d558}\u{c9c0} \u{c54a}\u{b294} \u{ce21}\u{c815}"
-        }
-        Missing::PermissionDenied => "\u{ce21}\u{c815} \u{ad8c}\u{d55c} \u{c5c6}\u{c74c}",
-        Missing::Disabled => "\u{c13c}\u{c11c} \u{ae30}\u{b2a5} \u{aebc}\u{c9d0}",
-        Missing::Stale => "\u{ce21}\u{c815} \u{c2dc}\u{ac01} \u{bd88}\u{c77c}\u{ce58}",
+        Missing::Pending => "측정 중",
+        Missing::Unavailable => "측정 불가",
+        Missing::Unsupported => "미지원",
+        Missing::PermissionDenied => "권한 없음",
+        Missing::Disabled => "꺼짐",
+        Missing::Stale => "갱신 지연",
+    }
+}
+
+pub(crate) fn compact(value: f64, unit: &str) -> String {
+    if !value.is_finite() {
+        "—".into()
+    } else if value > 0. && value < 0.05 {
+        format!("<0.1{unit}")
+    } else {
+        let rounded = format!("{value:.1}");
+        format!("{}{unit}", rounded.strip_suffix(".0").unwrap_or(&rounded))
     }
 }
 
 fn quantity_text(value: Observation<f64>, unit: &str) -> String {
     match value {
-        Observation::Measured(n) | Observation::Partial { subtotal: n, .. } if n.is_finite() => {
-            if (n - n.round()).abs() < 0.05 {
-                format!("{n:.0}{unit}")
-            } else {
-                format!("{n:.1}{unit}")
-            }
-        }
-        Observation::Measured(_) | Observation::Partial { .. } | Observation::Missing(_) => {
-            "\u{2014}".into()
-        }
+        Observation::Measured(n) | Observation::Partial { subtotal: n, .. } => compact(n, unit),
+        Observation::Missing(_) => "—".into(),
     }
 }
 
@@ -422,6 +429,29 @@ struct TrendFrame {
     battery: Option<TrendDatum>,
     interval: SampleInterval,
     values: Vec<TrendDatum>,
+    transfers: TransferTrends,
+    apps: AppTrends,
+}
+
+#[derive(Clone, Copy)]
+struct TrendView<'a> {
+    key: &'a TrendKey,
+    source: &'a Cow<'static, str>,
+    window: Window,
+    unit: Unit,
+    value: Observation<f64>,
+}
+
+impl TrendDatum {
+    fn view(&self) -> TrendView<'_> {
+        TrendView {
+            key: &self.key,
+            source: &self.source,
+            window: self.window,
+            unit: self.unit,
+            value: self.value,
+        }
+    }
 }
 pub struct TimelinePoint {
     key: SampleKey,
@@ -484,6 +514,7 @@ pub struct DashboardSample {
     apps: Vec<AppPresentation>,
     apps_reason: Option<Missing>,
     skipped: [usize; 3],
+    rankings: AppRankings,
     power: Option<PowerPresentation>,
     history: Vec<Arc<TrendFrame>>,
 }
@@ -525,7 +556,8 @@ impl DashboardSample {
         RingPresentation { value }
     }
     fn trend_frame(&self, interval: SampleInterval) -> TrendFrame {
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity(1 + 2 * usize::from(self.power.is_some()));
+        let mut transfers = TransferTrends::default();
         match &self.system {
             Observation::Measured(n) | Observation::Partial { subtotal: n, .. } => {
                 values.push(TrendDatum::reading(
@@ -533,18 +565,7 @@ impl DashboardSample {
                     &n.system.gpu,
                     self.stamp,
                 ));
-                for transfer in &n.transfers {
-                    values.push(TrendDatum::reading(
-                        TrendKey::Incoming(transfer.incoming.scope.clone()),
-                        &transfer.incoming,
-                        self.stamp,
-                    ));
-                    values.push(TrendDatum::reading(
-                        TrendKey::Outgoing(transfer.outgoing.scope.clone()),
-                        &transfer.outgoing,
-                        self.stamp,
-                    ));
-                }
+                transfers = TransferTrends::capture(&n.transfers, self.stamp);
             }
             Observation::Missing(reason) => {
                 values.push(TrendDatum::gap(
@@ -552,33 +573,6 @@ impl DashboardSample {
                     self.stamp,
                     *reason,
                 ));
-            }
-        }
-        for app in &self.apps {
-            let usage = app.activity.usage();
-            for resource in Resource::ALL {
-                let key = TrendKey::App(app.owner().clone(), resource);
-                let reading = match resource {
-                    Resource::Cpu => &usage.cpu,
-                    Resource::Gpu => &usage.gpu,
-                    Resource::Ram => {
-                        values.push(TrendDatum {
-                            key,
-                            source: usage.footprint.source.clone(),
-                            window: usage.footprint.window,
-                            unit: Unit::Percent,
-                            value: app.activity.percent(resource),
-                        });
-                        continue;
-                    }
-                };
-                values.push(TrendDatum::reading(key, reading, self.stamp));
-            }
-            for (key, reading) in [
-                (TrendKey::AppReceived(app.owner().clone()), &usage.received),
-                (TrendKey::AppSent(app.owner().clone()), &usage.sent),
-            ] {
-                values.push(TrendDatum::reading(key, reading, self.stamp));
             }
         }
         if let Some(power) = &self.power {
@@ -602,6 +596,8 @@ impl DashboardSample {
             }),
             interval,
             values,
+            transfers,
+            apps: AppTrends::capture(&self.apps),
         }
     }
 }
@@ -702,6 +698,7 @@ impl DashboardStream {
             wall_time: frame.wall_time,
             insights: Insights::default(),
             system: frame.system,
+            rankings: AppRankings::capture(&apps, apps_reason, skipped),
             apps,
             apps_reason,
             skipped,
@@ -725,6 +722,10 @@ impl DashboardStream {
         Ok(sample)
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+#[path = "dashboard_model/tests/performance.rs"]
+mod performance;
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
@@ -1566,6 +1567,23 @@ mod tests {
     }
 
     #[test]
+    fn app_and_process_labels_distinguish_tiny_readings_from_idle() {
+        let at = stamp(Instant::now(), 0);
+        let mut apps = raw_apps(at, [Measured(0.04), Measured(0.)]);
+        let group = &mut apps.groups[0];
+        group.usage.cpu.value = Measured(0.04);
+        group.usage.footprint.value = Measured(4096);
+        let sample = DashboardStream::default()
+            .present(ProducerFrame::new(at).with_apps(Ok(apps)))
+            .unwrap();
+        let app = sample.app(&browser()).unwrap();
+        assert_eq!(app.activity().text(Resource::Cpu), "<0.1%");
+        assert_eq!(app.activity().text(Resource::Ram), "<0.1 MB");
+        assert_eq!(app.processes()[0].activity().text(Resource::Cpu), "<0.1%");
+        assert_eq!(app.processes()[1].activity().text(Resource::Cpu), "0%");
+    }
+
+    #[test]
     fn first_complete_process_order_waits_for_baseline_then_stays_fixed() {
         let base = Instant::now();
         let mut stream = DashboardStream::default();
@@ -1676,6 +1694,9 @@ mod tests {
     #[test]
     fn ring_rounding_invalid_values_and_observed_zero_keep_their_meaning() {
         for (value, band, text) in [
+            (Measured(0.04), RingBand::Normal, "<0.1%"),
+            (Measured(0.3), RingBand::Normal, "0.3%"),
+            (Measured(0.), RingBand::Normal, "0%"),
             (Measured(59.6), RingBand::Caution, "60%"),
             (Measured(84.6), RingBand::High, "85%"),
             (Measured(-1.0), RingBand::Unavailable, "\u{2014}"),

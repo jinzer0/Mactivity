@@ -18,38 +18,40 @@ use mactivity::{
 use std::time::{Duration, Instant};
 
 pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, allows_motion: bool) -> Div {
-    let mut volumes = section(m, "볼륨 여유 공간");
-    let mut devices = section(m, "물리 장치 I/O");
+    const STARTUP_VOLUME: &str = "시동 볼륨";
+    let mut volumes = section(m, "여유 공간");
+    let mut devices = section(m, "디스크 읽기·쓰기");
     match system(sample) {
         Observation::Measured(native)
         | Observation::Partial {
             subtotal: native, ..
         } => {
             match &native.volumes.default {
-                Observation::Measured(v) => volumes = volumes.child(volume(m, v, true)),
+                Observation::Measured(v) => volumes = volumes.child(volume(m, v, STARTUP_VOLUME)),
                 Observation::Partial { reason, .. } | Observation::Missing(reason) => {
-                    volumes = volumes.child(fact(m, "시동 데이터 볼륨", missing(*reason)));
+                    volumes = volumes.child(fact(m, STARTUP_VOLUME, missing(*reason)));
                 }
             }
-            for v in &native.volumes.detail {
-                if !matches!(&native.volumes.default, Observation::Measured(d) if d.id == v.id) {
-                    volumes = volumes.child(volume(m, v, false));
-                }
-            }
-            let mut count = 0;
-            for t in &native.transfers {
-                if let TransferScope::PhysicalDevice(id) = t.incoming.scope {
-                    devices = devices.child(transfer(
-                        m,
-                        TransferScope::PhysicalDevice(id),
-                        Some(t),
-                        sample,
-                    ));
-                    count += 1;
-                }
-            }
+            let others = native.volumes.detail.iter().filter(
+                |v| !matches!(&native.volumes.default, Observation::Measured(d) if d.id == v.id),
+            );
+            volumes = volumes.children(
+                others
+                    .enumerate()
+                    .map(|(i, v)| volume(m, v, format!("볼륨 {}", i + 1))),
+            );
+            let disks = native
+                .transfers
+                .iter()
+                .filter(|t| matches!(t.incoming.scope, TransferScope::PhysicalDevice(_)));
+            let count = disks.clone().count();
             if count == 0 {
-                devices = devices.child(hint(m, "표시할 물리 장치 측정값 없음"));
+                devices = devices.child(hint(m, missing(Missing::Unavailable)));
+            } else {
+                devices = devices.children(disks.enumerate().map(|(index, disk)| {
+                    let title = (count > 1).then(|| format!("디스크 {}", index + 1));
+                    transfer(m, disk.incoming.scope.clone(), title, Some(disk), sample)
+                }));
             }
         }
         Observation::Missing(reason) => {
@@ -59,15 +61,13 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, allows_motion: 
     }
     v_flex()
         .gap_4()
-        .child(volumes.child(hint(
-            m,
-            "같은 컨테이너를 공유하는 볼륨은 합산하지 않습니다.",
-        )))
+        .child(volumes)
         .child(devices)
         .child(LogicalIo::new(sample, m, allows_motion))
 }
 
 const DIRECTIONS: [(&str, &str); 2] = [("logical-read", "읽기"), ("logical-write", "쓰기")];
+const PROCESS_IO: &str = "프로세스별 읽기·쓰기";
 const SELECTION_TINT: Duration = Duration::from_millis(180);
 
 struct Selection {
@@ -215,10 +215,7 @@ impl RenderOnce for LogicalIo {
                 selected.update(cx, |selection, _| selection.tint_at = None);
             }
         }
-        let body = section(m, "앱별 논리 I/O").child(hint(
-            m,
-            "프로세스가 요청한 읽기·쓰기입니다. 물리 장치 전송량 및 저장 용량과는 별개입니다.",
-        ));
+        let body = section(m, "앱별 읽기·쓰기");
         let apps = match self.apps {
             Ok(apps) if apps.is_empty() => return body.child(hint(m, "표시할 앱 없음")),
             Ok(apps) => apps,
@@ -279,31 +276,27 @@ impl RenderOnce for LogicalIo {
             .overflow_y_scroll()
             .flex_1()
             .children(rows);
-        body.child(hint(m, "읽기와 쓰기는 각각 같은 눈금으로 비교합니다."))
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_4()
-                    .min_w_0()
-                    .when(m.inspector_stacked(window), |d| {
-                        d.flex_col().items_stretch()
-                    })
-                    .child(list)
-                    .child(inspector.unwrap_or_else(|| {
-                        section(m, "프로세스별 논리 I/O")
-                            .min_w_0()
-                            .flex_1()
-                            .child(hint(
-                                m,
-                                if owner.is_some() {
-                                    "선택한 앱이 현재 표본에 없습니다."
-                                } else {
-                                    "앱을 선택하면 프로세스가 표시됩니다."
-                                },
-                            ))
-                    })),
-            )
+        body.child(
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .min_w_0()
+                .when(m.inspector_stacked(window), |d| {
+                    d.flex_col().items_stretch()
+                })
+                .child(list)
+                .child(inspector.unwrap_or_else(|| {
+                    section(m, PROCESS_IO).min_w_0().flex_1().child(hint(
+                        m,
+                        if owner.is_some() {
+                            "선택한 앱을 찾을 수 없음"
+                        } else {
+                            "앱 선택"
+                        },
+                    ))
+                })),
+        )
     }
 }
 
@@ -358,61 +351,50 @@ fn process_inspector(m: Metrics, app: &mut AppIo, tint: Option<Hsla>) -> Div {
                 .size_full(),
             )
         });
-    section(m, "프로세스별 논리 I/O")
-        .min_w_0()
-        .flex_1()
-        .child(name)
-        .child(
-            v_flex()
-                .id("storage-process-inspector")
-                .role(Role::Group)
-                .aria_label(app.name.clone())
-                .test_support()
-                .min_h_0()
-                .max_h(COLLECTION_HEIGHT)
-                .overflow_y_scroll()
-                .children(processes.into_iter().map(|process| {
-                    v_flex()
-                        .id(process.id)
-                        .role(Role::ListItem)
-                        .aria_label(process.label.clone())
-                        .test_support()
-                        .gap_1()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(m.border)
-                        .child(heading(process.label).truncate())
-                        .children(
-                            DIRECTIONS
-                                .into_iter()
-                                .zip(process.rates)
-                                .map(|((_, label), rate)| {
-                                    compact_fact(m, label, transfer_rate(rate))
-                                }),
-                        )
-                })),
-        )
+    section(m, PROCESS_IO).min_w_0().flex_1().child(name).child(
+        v_flex()
+            .id("storage-process-inspector")
+            .role(Role::Group)
+            .aria_label(app.name.clone())
+            .test_support()
+            .min_h_0()
+            .max_h(COLLECTION_HEIGHT)
+            .overflow_y_scroll()
+            .children(processes.into_iter().map(|process| {
+                v_flex()
+                    .id(process.id)
+                    .role(Role::ListItem)
+                    .aria_label(process.label.clone())
+                    .test_support()
+                    .gap_1()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(m.border)
+                    .child(heading(process.label).truncate())
+                    .children(
+                        DIRECTIONS
+                            .into_iter()
+                            .zip(process.rates)
+                            .map(|((_, label), rate)| compact_fact(m, label, transfer_rate(rate))),
+                    )
+            })),
+    )
 }
 
-fn volume(m: Metrics, v: &Volume, startup: bool) -> impl IntoElement {
-    let name = if startup {
-        "시동 데이터 볼륨".into()
-    } else {
-        format!("볼륨 {}", v.id.0)
-    };
+fn volume(m: Metrics, v: &Volume, name: impl Into<SharedString>) -> impl IntoElement {
     let capacity = format!(
-        "{:.1} / {:.1} GB 남음",
+        "{:.1} / {:.1} GB",
         v.available_bytes as f64 / 1e9,
         v.capacity_bytes as f64 / 1e9,
     );
     fact_with_value(
         m,
-        format!("{name} · 컨테이너 {}", v.container),
+        name,
         number(capacity.clone())
             .text_sm()
             .id("storage-volume-capacity")
             .role(Role::Label)
-            .aria_value(capacity)
+            .aria_value(format!("{capacity} 남음"))
             .test_support(),
     )
     .id(format!("storage-volume-{}", v.id.0))

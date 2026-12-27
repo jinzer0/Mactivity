@@ -21,6 +21,61 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+mod center;
+mod diagnosis;
+
+#[gpui_kit::test]
+fn leader_selection_survives_history_and_live_rank_change(cx: &mut TestAppContext) {
+    let (feed, publish) = LiveFeed::manual();
+    let window = cx.update(|cx| {
+        crate::initialize(cx);
+        assert!(start_monitor(cx, None, |_| Ok(feed)));
+        cx.windows()[0]
+    });
+    let mut fixture = FixtureStream::new(FixtureKind::Cpu40);
+    let mut tick = Stamp {
+        at: Instant::now() - Duration::from_secs(4),
+        epoch: 0,
+    };
+    let mut show = |cx: &mut TestAppContext, step| {
+        fixture.set_next(step);
+        publish(tick, Arc::new(fixture.sample(tick)));
+        tick.at += Duration::from_secs(1);
+        cx.run_until_parked();
+    };
+
+    for (width, height) in [(1100., 720.), (720., 600.)] {
+        cx.simulate_window_resize(window, size(px(width), px(height)));
+        show(cx, FixtureStep::Steady);
+        cx.update_window(window, |_, win, cx| {
+            win.render_frame(cx);
+            win.click("leader-CPU:/Fixture/Browser.app", cx);
+            assert_eq!(win.find("process-inspector").label(), Some("Browser"));
+            assert_eq!(win.find("app-total-cpu").value(), Some("24%"));
+            win.click("history-inspect", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        show(cx, FixtureStep::RankCrossover);
+        cx.update_window(window, |_, win, cx| {
+            win.render_frame(cx);
+            assert_eq!(
+                win.find("history-leader:/Fixture/Browser.app").value(),
+                Some("24%")
+            );
+            win.click("history-live", cx);
+            assert!(win.try_find("history-time").is_none());
+            assert_eq!(win.find("process-inspector").label(), Some("Browser"));
+            assert_eq!(win.find("app-total-cpu").value(), Some("6%"));
+            win.press("cmd-1", cx);
+            let leader = win.find("leader-CPU:/Fixture/Editor.app");
+            assert!(leader.visible());
+            assert!(leader.label().unwrap().contains("32%"));
+        })
+        .unwrap();
+    }
+}
+
 #[gpui_kit::test]
 fn diagnosis_time_cursor(cx: &mut TestAppContext) {
     let (feed, publish) = LiveFeed::manual();
@@ -36,6 +91,12 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
     let mut fixture = FixtureStream::new(FixtureKind::Cpu40);
     let mut stream = DashboardStream::default();
     let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let local = std::process::Command::new("/bin/date")
+        .args(["-r", "1800000000", "+%H:%M:%S"])
+        .output()
+        .unwrap();
+    assert!(local.status.success());
+    let expected_clock = String::from_utf8(local.stdout).unwrap();
     for remaining in (0..=32).rev() {
         let stamp = Stamp {
             at: end.at - Duration::from_secs(remaining),
@@ -82,6 +143,10 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(window, |_, win, cx| {
         win.render_frame(cx);
+        assert_eq!(
+            win.find("history-time").value(),
+            Some(expected_clock.trim())
+        );
         win.click("history-open:/Fixture/Browser.app", cx);
         let inspector = win.find("process-inspector");
         assert_eq!(inspector.label(), Some("Browser"));

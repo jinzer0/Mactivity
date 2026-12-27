@@ -1,13 +1,118 @@
 use super::RouteFeedback;
 use crate::{
+    dashboard::tests::{open, publish},
     dashboard_model::{DashboardSample, DashboardStream, ProducerFrame},
     fixtures::{FixtureKind, FixtureStream},
 };
+use gpui_kit::{AppContext, Role, TestAppContext, test::TestWindowExt};
 use mactivity::{
+    apps::{AppGroup, AppSnapshot, Usage},
     metrics::{Missing, Observation, Stamp},
     system::{NativeSample, NetworkSelection, select_volumes},
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[gpui_kit::test]
+fn app_network_shows_one_state_when_all_rates_are_unsupported(cx: &mut TestAppContext) {
+    let (handle, view, mut fixture, at) = open(cx);
+    publish(cx, &view, &mut fixture, at);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("cmd-6", cx);
+        assert_eq!(
+            window.find_all("app-network-rate").len(),
+            0,
+            "unsupported app rates must not repeat per app"
+        );
+        let state = window.find("app-network-status");
+        assert!(state.visible());
+        assert_eq!(state.role(), Some(Role::Status));
+        assert_eq!(
+            window.find("network-default-interface").value(),
+            Some("fixture-en0")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn app_network_keeps_rates_and_charts_when_support_is_mixed(cx: &mut TestAppContext) {
+    use Observation::{Measured, Missing as Gap, Partial};
+    let (handle, view, mut fixture, at) = open(cx);
+    let stamp = Stamp { at, epoch: 1 };
+    let initial = fixture.sample(stamp).unwrap();
+    let groups = initial
+        .apps()
+        .iter()
+        .filter_map(|app| {
+            let (received, sent) = match app.name() {
+                "Browser" => (Measured(0.), Gap(Missing::PermissionDenied)),
+                "Editor" => (
+                    Gap(Missing::Unsupported),
+                    Partial {
+                        subtotal: 2_500_000.,
+                        reason: Missing::PermissionDenied,
+                    },
+                ),
+                _ => return None,
+            };
+            let usage = app.activity().usage();
+            let mut received_reading = usage.received.clone();
+            received_reading.value = received;
+            let mut sent_reading = usage.sent.clone();
+            sent_reading.value = sent;
+            Some(AppGroup {
+                owner: app.owner().clone(),
+                members: Vec::new(),
+                usage: Usage {
+                    cpu: usage.cpu.clone(),
+                    gpu: usage.gpu.clone(),
+                    footprint: usage.footprint.clone(),
+                    received: received_reading,
+                    sent: sent_reading,
+                    read: usage.read.clone(),
+                    written: usage.written.clone(),
+                },
+            })
+        })
+        .collect();
+    let apps = AppSnapshot {
+        stamp,
+        logical_cpus: Ok(4),
+        groups,
+        skipped_denied: 0,
+        skipped_stale: 0,
+        skipped_unavailable: 0,
+    };
+    let result =
+        Arc::new(DashboardStream::default().present(ProducerFrame::new(stamp).with_apps(Ok(apps))));
+    cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("cmd-6", cx);
+        assert!(window.try_find("app-network-status").is_none());
+        assert_eq!(window.find_all("app-network-rate").len(), 4);
+        for (app, direction, label, expected) in [
+            ("Browser", "receive", "수신", "0.00 MB/s"),
+            ("Browser", "send", "송신", "— · 권한 없음"),
+            ("Editor", "receive", "수신", "— · 미지원"),
+            ("Editor", "send", "송신", "2.50 MB/s · 일부 측정: 권한 없음"),
+        ] {
+            let mut scope = window.within(format!("network-app:/Fixture/{app}.app"));
+            let rate = scope.within(direction).find("app-network-rate");
+            assert_eq!(rate.label(), Some(label));
+            assert_eq!(rate.value(), Some(expected));
+        }
+        for app in ["Browser", "Editor"] {
+            let scope = window.within(format!("network-app:/Fixture/{app}.app"));
+            assert_eq!(scope.find_all("trace").len(), 1);
+        }
+    })
+    .unwrap();
+}
 
 fn snapshot(stamp: Stamp, route: Observation<String>) -> DashboardSample {
     let sample = FixtureStream::new(FixtureKind::Cpu40)

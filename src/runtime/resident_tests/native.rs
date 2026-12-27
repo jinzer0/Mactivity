@@ -78,6 +78,13 @@ impl FakeMenu {
         (native.creates, native.removals)
     }
 
+    pub(super) fn unavailable(&self) -> String {
+        let native = self.0.borrow();
+        let (title, reason, _) = native.rendered.as_ref().unwrap();
+        assert_eq!(title, "CPU —");
+        reason.clone().filter(|s| !s.is_empty()).unwrap()
+    }
+
     pub(super) fn shows(&self, title: &str, detail: Option<&str>, mini_open: bool) {
         let native = self.0.borrow();
         let (actual, explanation, open) =

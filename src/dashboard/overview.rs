@@ -5,14 +5,14 @@ use super::{
     power_flow::diagram,
     resource_tab, tab_name,
     visual::{
-        Metrics, TraceUnit, compact_fact, fact, heading, hint, missing, number, quantity,
-        reading_provenance, recovered, ring, scalar, section, system, trace, window_text,
+        Metrics, TraceUnit, compact_fact, fact, heading, hint, memory_capacity, missing, number,
+        percent, quantity, recovered, resource_percent, ring, scalar, section, system, trace,
         with_reason,
     },
 };
 use crate::dashboard_model::{
     DashboardSample, PowerPresentation, Resource, RingBand, RingPresentation, Tab, TrendKey,
-    current_value,
+    compact, current_value,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -24,9 +24,12 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
     metrics::{Missing, Observation, PowerPoint, Reading, Unit},
-    power::{Charge, Flow, SensorAccess},
+    power::{Charge, Flow},
     system::{SensorScope, decimal_gigabytes},
 };
+
+#[cfg(all(test, debug_assertions))]
+mod tests;
 
 const RESOURCE_TRACE_HEIGHT: Rems = Rems(2.8125);
 const POWER_TRACE_HEIGHT: Rems = Rems(4.);
@@ -38,6 +41,20 @@ const POWER_CHANNELS: [PowerPoint; 3] = [
 ];
 
 impl DashboardView {
+    fn power_snapshot(&self) -> Result<&PowerPresentation, Missing> {
+        if let Some(reason) = self.interruption {
+            return Err(match reason {
+                crate::live::Interruption::Delayed(_) => Missing::Stale,
+                crate::live::Interruption::Stopped => Missing::Unavailable,
+            });
+        }
+        match self.latest.as_deref() {
+            None => Err(Missing::Pending),
+            Some(Err(_)) => Err(Missing::Stale),
+            Some(Ok(sample)) => sample.power().ok_or(Missing::Unavailable),
+        }
+    }
+
     pub(super) fn overview(
         &self,
         sample: Option<&DashboardSample>,
@@ -64,8 +81,7 @@ impl DashboardView {
                         .child(div().size_2().rounded_full().bg(m.band(band)))
                         .child(hint(m, label))
                 }),
-            )
-            .child(hint(m, "메모리 압력이나 장애를 뜻하지 않습니다."));
+            );
         let (inline_legend, below_legend) = if narrow {
             (None, Some(legend))
         } else {
@@ -94,9 +110,13 @@ impl DashboardView {
                     .when(i > 0 && narrow, |d| d.border_t_1().border_color(m.border))
                     .child(open)
             }));
-        let power = sample.and_then(DashboardSample::power);
-        let direction = flow_description(power.map_or(Flow::Unknown, PowerPresentation::flow));
-        let directions_note = format!("{direction} · 각 전력은 측정 지점이 다릅니다.");
+        let power = self.power_snapshot();
+        let direction = match power {
+            Ok(p) => flow_description(p.flow()).unwrap_or("공급 방향 —"),
+            Err(Missing::Pending) => "공급 방향 확인 중",
+            Err(Missing::Stale) => "공급 방향 갱신 지연",
+            Err(_) => "공급 방향 —",
+        };
         v_flex()
             .gap_2()
             .when(!m.compact, |d| d.gap_2p5())
@@ -111,7 +131,9 @@ impl DashboardView {
                             .children(inline_legend)
                             .child(hint(m, "최근 60초 · 0–100%").flex_shrink_0()),
                     )
-                    .child(self.leader_strip(sample, m, cx))
+                    .when_some(sample, |row, sample| {
+                        row.child(self.leader_strip(Some(sample), m, cx))
+                    })
                     .children(below_legend),
             )
             .child(
@@ -121,7 +143,9 @@ impl DashboardView {
                     .border_color(m.border)
                     .child(cards),
             )
-            .child(self.cores(sample, m, cx))
+            .when_some(sample, |body, sample| {
+                body.child(self.cores(Some(sample), m, cx))
+            })
             .child(
                 section(m, "전력 흐름").child(
                     Button::new("overview-power")
@@ -130,8 +154,9 @@ impl DashboardView {
                         .w_full()
                         .p_0()
                         .accessibility_label(format!(
-                            "Battery 상세 열기 · {}",
-                            power_summary(power)
+                            "{} 상세 열기 · {}",
+                            tab_name(Tab::Battery),
+                            power_summary(power),
                         ))
                         .child(power_overview(power, m, self.allows_motion(cx)))
                         .on_click(
@@ -140,10 +165,10 @@ impl DashboardView {
                 ),
             )
             .child(
-                hint(m, directions_note.clone())
+                hint(m, direction)
                     .id("power-overview-direction")
                     .role(Role::Label)
-                    .aria_label(directions_note)
+                    .aria_label(direction)
                     .test_support(),
             )
     }
@@ -157,9 +182,12 @@ pub(super) fn resource_card(
 ) -> Div {
     let name = tab_name(resource_tab(resource));
     let reading = sample.map(|s| s.ring(resource));
-    let value = reading.as_ref().map_or(
-        Observation::Missing(Missing::Pending),
-        RingPresentation::value,
+    let (label, value, text) = resource_percent(
+        resource,
+        reading.as_ref().map_or(
+            Observation::Missing(Missing::Pending),
+            RingPresentation::value,
+        ),
     );
     let content = if link {
         v_flex()
@@ -178,36 +206,34 @@ pub(super) fn resource_card(
                     .child(ring(m, resource, reading.as_ref())),
             )
     } else {
-        let label = match resource {
-            Resource::Cpu => "기기 전체 CPU 사용률",
-            Resource::Gpu => "GPU 장치 사용률",
-            Resource::Ram => "물리 메모리 사용률",
+        let id = match resource {
+            Resource::Cpu => "cpu-device-usage",
+            Resource::Gpu => "gpu-device-usage",
+            Resource::Ram => "ram-capacity-percent",
         };
         let opacity = m.ring_motion(resource, reading.as_ref()).opacity;
-        let text = reading
-            .as_ref()
-            .map_or_else(|| "—".into(), RingPresentation::text);
-        let value = recovered(
-            number(text.clone()).text_2xl().line_height(relative(1.15)),
-            opacity,
-        );
-        let value = match resource {
-            Resource::Cpu => value.into_any_element(),
-            Resource::Gpu => {
-                measured_value(value, "gpu-device-usage", label, text).into_any_element()
-            }
-            Resource::Ram => {
-                measured_value(value, "ram-capacity-percent", label, text).into_any_element()
-            }
-        };
         v_flex().child(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .justify_between()
                 .child(heading(label))
-                .child(value),
+                .child(measured_value(
+                    recovered(
+                        number(scalar(value).map_or_else(|| "—".into(), percent))
+                            .text_2xl()
+                            .line_height(relative(1.15)),
+                        opacity,
+                    ),
+                    id,
+                    label,
+                    text.clone(),
+                )),
         )
     };
+    if link && sample.is_none() {
+        return content.w_full().min_w_0().px_4().py_1();
+    }
     content
         .w_full()
         .min_w_0()
@@ -225,16 +251,19 @@ pub(super) fn resource_card(
                 } else {
                     rems(2.)
                 },
-                TraceUnit::Percent,
+                match resource {
+                    Resource::Cpu => TraceUnit::DeviceCpuPercent,
+                    Resource::Gpu | Resource::Ram => TraceUnit::Percent,
+                },
             )
         }))
-        .when(sample.is_none(), |d| {
-            d.child(hint(m, "최근 60초 · 표본 없음"))
+        .when(!matches!(value, Observation::Measured(_)), |d| {
+            if link && resource == Resource::Cpu && matches!(value, Observation::Partial { .. }) {
+                d.child(hint(m, format!("{label} {text}")))
+            } else {
+                d.child(hint(m, text))
+            }
         })
-        .when(
-            matches!(value, Observation::Missing(_) | Observation::Partial { .. }),
-            |d| d.child(hint(m, quantity(value, 0, "%"))),
-        )
         .child(resource_stats(sample, resource, !link, m))
 }
 
@@ -275,44 +304,41 @@ fn resource_stats(sample: Option<&DashboardSample>, r: Resource, verbose: bool, 
                 return body.child(compact_fact(m, "온도 · 클럭", missing(reason)));
             }
             body.child(sensor(&readings, Unit::Celsius, "온도", m, verbose))
-                .child(sensor(&readings, Unit::Hertz, "현재 클럭", m, verbose))
+                .child(sensor(&readings, Unit::Hertz, "클럭", m, verbose))
         }
         Resource::Ram => {
-            let used = system.map(|s| s.system.memory.used.value);
-            let physical = system.map(|s| s.system.memory.physical.value);
-            let get = |nested| match nested {
-                Observation::Measured(value)
-                | Observation::Partial {
-                    subtotal: value, ..
-                } => value,
-                Observation::Missing(reason) => Observation::Missing(reason),
-            };
-            let used = decimal_gigabytes(get(used));
-            let physical = decimal_gigabytes(get(physical));
-            let capacity = match (used, physical) {
-                (Observation::Measured(used), Observation::Measured(physical)) => {
-                    format!("{used:.1} / {physical:.1} GB")
+            let bytes = |reading: fn(&mactivity::system::MemorySample) -> &_| {
+                let Some(sample) = sample else {
+                    return Observation::Missing(Missing::Pending);
+                };
+                let match_reading = |native: &mactivity::system::NativeSample| {
+                    current_value(reading(&native.system.memory), sample.stamp())
+                };
+                match system {
+                    Observation::Measured(native) => match_reading(native),
+                    Observation::Partial { subtotal, reason } => match match_reading(subtotal) {
+                        Observation::Measured(subtotal) => {
+                            Observation::Partial { subtotal, reason }
+                        }
+                        value => value,
+                    },
+                    Observation::Missing(reason) => Observation::Missing(reason),
                 }
-                _ => format!(
-                    "{} / {}",
-                    quantity(used, 1, " GB"),
-                    quantity(physical, 1, " GB")
-                ),
             };
-            let pressure = pressure_text(sample);
+            let capacity = memory_capacity(bytes(|m| &m.used), bytes(|m| &m.physical));
+            let pressure = pressure_text(sample.map_or(
+                Observation::Missing(Missing::Pending),
+                DashboardSample::memory_pressure,
+            ));
             if !verbose {
                 return body.child(compact_fact(m, format!("메모리 압력 {pressure}"), capacity));
             }
             body.child(measured_fact(m, "memory-pressure", "메모리 압력", pressure))
-                .child(fact(m, "사용 / 물리 용량", capacity))
+                .child(fact(m, "사용량 / 전체 용량", capacity))
                 .child(fact(
                     m,
                     "스왑 사용",
-                    quantity(
-                        decimal_gigabytes(get(system.map(|s| s.system.memory.swap.value))),
-                        2,
-                        " GB",
-                    ),
+                    quantity(decimal_gigabytes(bytes(|m| &m.swap)), 2, " GB"),
                 ))
         }
     }
@@ -348,7 +374,7 @@ fn sensor(
                     SensorScope::Gpu(_) if !verbose => String::new(),
                     SensorScope::Cpu => "CPU".into(),
                     SensorScope::Core(core) => format!("코어 {}", core.0),
-                    SensorScope::Group(group) => format!("그룹 {group}"),
+                    SensorScope::Group(_) => String::new(),
                     SensorScope::Gpu(id) => format!("GPU {}", id.0),
                 };
                 let value = match unit {
@@ -365,6 +391,14 @@ fn sensor(
                 )
             }),
     )
+}
+
+fn core_percentage(value: Observation<f64>) -> String {
+    match scalar(value) {
+        Some(v) if v < 1. => percent(v),
+        Some(v) => format!("{v:.0}%"),
+        None => "—".into(),
+    }
 }
 
 impl DashboardView {
@@ -429,8 +463,8 @@ impl DashboardView {
                         }
                         None => (format!("#{id}"), m.muted),
                     };
-                let percentage = scalar(value).map_or_else(|| "—".into(), |v| format!("{v:.0}%"));
-                let description = format!("{label} · {}", quantity(value, 0, "%"));
+                let percentage = core_percentage(value);
+                let description = format!("{label} · {}", with_reason(value, percentage.clone()));
                 v_flex()
                     .flex_1()
                     .min_w(CORE_MIN_WIDTH)
@@ -498,58 +532,76 @@ impl DashboardView {
 }
 
 fn battery_state(power: &PowerPresentation) -> String {
-    let status = power.aligned().status.clone();
+    let status = &power.aligned().status;
     if status.present == Observation::Measured(false) {
         return "내장 배터리 없음".into();
     }
     let charge = match status.charge {
         Observation::Measured(Charge::Charging) => "충전 중".into(),
-        Observation::Measured(Charge::Full) => "완전히 충전됨".into(),
-        Observation::Measured(Charge::NotCharging) => "충전하지 않음".into(),
+        Observation::Measured(Charge::Full) => "충전 완료".into(),
+        Observation::Measured(Charge::NotCharging) => "충전 안 함".into(),
         Observation::Measured(Charge::Discharging) => "방전 중".into(),
         Observation::Missing(r) | Observation::Partial { reason: r, .. } => missing(r),
     };
     format!("배터리 {} · {charge}", quantity(status.percent, 0, "%"))
 }
 
-fn flow_name(point: PowerPoint) -> &'static str {
+pub(super) const fn flow_name(point: PowerPoint) -> &'static str {
     match point {
         PowerPoint::BatteryFlow => "배터리 충·방전",
-        PowerPoint::MacInputDc => "어댑터 입력 · Mac 단자 DC",
-        PowerPoint::WholeMacConsumption => "Mac 소비",
+        PowerPoint::MacInputDc => "어댑터 입력",
+        PowerPoint::WholeMacConsumption => "Mac 소비전력",
         PowerPoint::AdapterRating => "어댑터 정격",
+    }
+}
+
+fn battery_flow_name(value: Observation<f64>) -> &'static str {
+    match value {
+        Observation::Measured(watts) if watts.is_finite() && watts > 0. => "배터리 충전",
+        Observation::Measured(watts) if watts.is_finite() && watts < 0. => "배터리 방전",
+        _ => flow_name(PowerPoint::BatteryFlow),
     }
 }
 
 fn actual(power: &PowerPresentation, point: PowerPoint) -> String {
     match power.simultaneous(point).value {
+        // The flow label already identifies charge or discharge. The trace stays signed.
+        Observation::Measured(watts) if point == PowerPoint::BatteryFlow => {
+            compact(watts.abs(), " W")
+        }
         Observation::Partial { reason, .. } => missing(reason),
         value => with_reason(value, power.text(point)),
     }
 }
 
-fn flow_description(flow: Flow) -> &'static str {
+fn flow_description(flow: Flow) -> Option<&'static str> {
     use Flow::*;
     match flow {
-        AdapterToMacAndBattery => "어댑터 → Mac · 어댑터 → 배터리",
-        AdapterAndBatteryToMac => "어댑터 → Mac · 배터리 → Mac",
-        AdapterToMac => "어댑터 → Mac",
-        BatteryToMac => "배터리 → Mac",
-        UpsToMac => "UPS → Mac",
-        Unknown => "공급 방향 확인 중",
+        AdapterToMacAndBattery => Some("어댑터 → Mac · 어댑터 → 배터리"),
+        AdapterAndBatteryToMac => Some("어댑터 → Mac · 배터리 → Mac"),
+        AdapterToMac => Some("어댑터 → Mac"),
+        BatteryToMac => Some("배터리 → Mac"),
+        UpsToMac => Some("UPS → Mac"),
+        Unknown => None,
     }
 }
 
-fn power_summary(power: Option<&PowerPresentation>) -> String {
+fn power_summary(power: Result<&PowerPresentation, Missing>) -> String {
+    let consumption = flow_name(PowerPoint::WholeMacConsumption);
     power.map_or_else(
-        || "전원 상태 확인 중 · 현재 Mac 소비전력 —".into(),
+        |reason| match reason {
+            Missing::Pending => format!("전원 상태 확인 중 · {consumption} 측정 중"),
+            Missing::Stale => format!("전원 갱신 지연 · {consumption} —"),
+            _ => format!("전원 — · {consumption} —"),
+        },
         |p| {
             format!(
-                "{} · {} · Mac 소비 {} · 어댑터 입력 {} · 배터리 충·방전 {}",
-                p.supply_text(),
-                flow_description(p.flow()),
+                "{} · {consumption} {} · {} {} · {} {}",
+                flow_description(p.flow()).unwrap_or("공급 방향 —"),
                 actual(p, PowerPoint::WholeMacConsumption),
+                flow_name(PowerPoint::MacInputDc),
                 actual(p, PowerPoint::MacInputDc),
+                battery_flow_name(p.simultaneous(PowerPoint::BatteryFlow).value),
                 actual(p, PowerPoint::BatteryFlow),
             )
         },
@@ -557,7 +609,7 @@ fn power_summary(power: Option<&PowerPresentation>) -> String {
 }
 
 fn power_overview(
-    power: Option<&PowerPresentation>,
+    power: Result<&PowerPresentation, Missing>,
     m: Metrics,
     animate: bool,
 ) -> impl IntoElement {
@@ -575,21 +627,16 @@ fn power_overview(
         .role(Role::Group)
         .aria_label(power_summary(power))
         .test_support();
-    let Some(power) = power else {
-        return body
-            .child(heading("현재 Mac 소비전력 · —"))
-            .child(hint(m, "전원 상태 확인 중"))
-            .children(POWER_CHANNELS.map(|p| fact(m, flow_name(p), missing(Missing::Pending))));
+    let power = match power {
+        Ok(power) => power,
+        Err(reason) => {
+            return body.children(POWER_CHANNELS.map(|p| fact(m, flow_name(p), missing(reason))));
+        }
     };
-    use Flow::*;
     let flow = power.flow();
-    let status = power.supply_text();
-    let consumption = power.text(PowerPoint::WholeMacConsumption);
-    let battery_label = match flow {
-        AdapterToMacAndBattery => "배터리 충전",
-        BatteryToMac | AdapterAndBatteryToMac => "배터리 방전",
-        _ => "배터리 충·방전",
-    };
+    let status = flow_description(flow).map_or("전원 —", |_| power.supply_text());
+    let consumption = actual(power, PowerPoint::WholeMacConsumption);
+    let battery_label = battery_flow_name(power.simultaneous(PowerPoint::BatteryFlow).value);
     body.child(
         h_flex()
             .justify_between()
@@ -598,7 +645,10 @@ fn power_overview(
             .flex_wrap()
             .child(
                 v_flex()
-                    .child(hint(m, "현재 Mac 소비전력").font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        hint(m, flow_name(PowerPoint::WholeMacConsumption))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
@@ -621,15 +671,11 @@ fn power_overview(
     .child(
         h_flex().items_start().gap_2().children(
             [
+                (flow_name(PowerPoint::MacInputDc), PowerPoint::MacInputDc),
                 (
-                    if flow == UpsToMac {
-                        "UPS 공급 · 어댑터 DC 별도"
-                    } else {
-                        "어댑터 입력 · DC"
-                    },
-                    PowerPoint::MacInputDc,
+                    flow_name(PowerPoint::WholeMacConsumption),
+                    PowerPoint::WholeMacConsumption,
                 ),
-                ("Mac 소비", PowerPoint::WholeMacConsumption),
                 (battery_label, PowerPoint::BatteryFlow),
             ]
             .map(|(label, point)| {
@@ -653,35 +699,20 @@ fn power_overview(
     )
 }
 
-pub(super) fn battery(
-    sample: Option<&DashboardSample>,
-    narrow: bool,
-    m: Metrics,
-    animate: bool,
-) -> Div {
-    let power = sample.and_then(DashboardSample::power);
-    let snapshot = sample.zip(power);
-    let gap = if sample.is_some() {
-        Missing::Unavailable
-    } else {
-        Missing::Pending
-    };
+pub(super) fn battery(view: &DashboardView, narrow: bool, m: Metrics, animate: bool) -> Div {
+    let sample = view.sample();
+    let power = view.power_snapshot();
+    let snapshot = sample.zip(power.ok());
+    let gap = power.err().unwrap_or(Missing::Unavailable);
     let summary = section(m, "전원 공급과 배터리")
         .child(power_overview(power, m, animate))
         .child(fact(
             m,
             "공급 방향",
-            power.map_or_else(|| missing(gap), |p| flow_description(p.flow()).into()),
-        ))
-        .children(snapshot.map(|(sample, power)| {
-            hint(
-                m,
-                format!(
-                    "공급원·배터리 상태 · IOPS · {}",
-                    window_text(power.aligned().status.window, sample.stamp())
-                ),
-            )
-        }));
+            power.map_or_else(missing, |p| {
+                flow_description(p.flow()).unwrap_or("—").into()
+            }),
+        ));
 
     let charts = div()
         .flex()
@@ -700,61 +731,32 @@ pub(super) fn battery(
                 (PowerPoint::BatteryFlow, "battery-flow", Resource::Cpu),
             ]
             .map(|(point, channel, color)| {
-                let reading =
-                    snapshot.map(|(sample, power)| (power.reading(point), sample.stamp()));
-                let source = reading.map(|(reading, _)| reading.source.as_ref());
-                let value = reading.map_or_else(
-                    || missing(gap),
-                    |(reading, stamp)| quantity(current_value(reading, stamp), 1, " W"),
-                );
+                let reading = snapshot.map_or(Observation::Missing(gap), |(sample, power)| {
+                    current_value(power.reading(point), sample.stamp())
+                });
+                let value = quantity(reading, 1, " W");
+                let label = flow_name(point);
                 v_flex()
-                    .id(flow_name(point))
+                    .id(label)
                     .min_w_0()
                     .when(narrow, |d| d.w_full())
                     .when(!narrow, |d| d.flex_1())
                     .gap_2()
-                    .child(heading(flow_name(point)))
-                    .child(
-                        number(value.clone())
-                            .text_lg()
-                            .id(channel)
-                            .role(Role::Label)
-                            .aria_label(source.unwrap_or(flow_name(point)).to_owned())
-                            .aria_value(value)
-                            .test_support(),
-                    )
+                    .child(heading(label))
+                    .child(measured_value(
+                        number(value.clone()).text_lg(),
+                        channel,
+                        label,
+                        value,
+                    ))
                     .children(sample.map(|sample| {
-                        let timeline = sample.timeline(&TrendKey::Power(point));
-                        let mut earlier_sources = Vec::new();
-                        for p in timeline
-                            .points()
-                            .iter()
-                            .filter(|p| scalar(p.value()).is_some())
-                        {
-                            let origin = p.source();
-                            if Some(origin) != source && !earlier_sources.contains(&origin) {
-                                earlier_sources.push(origin);
-                            }
-                        }
-                        let note = (!earlier_sources.is_empty()).then(|| {
-                            hint(
-                                m,
-                                format!("이전 측정 출처 · {}", earlier_sources.join(" · ")),
-                            )
-                        });
-                        v_flex()
-                            .gap_1()
-                            .child(trace(
-                                m,
-                                timeline,
-                                m.trace(color),
-                                POWER_TRACE_HEIGHT,
-                                TraceUnit::Watts,
-                            ))
-                            .children(reading.map(|(reading, stamp)| {
-                                hint(m, reading_provenance(reading, stamp))
-                            }))
-                            .children(note)
+                        trace(
+                            m,
+                            sample.timeline(&TrendKey::Power(point)),
+                            m.trace(color),
+                            POWER_TRACE_HEIGHT,
+                            TraceUnit::Watts,
+                        )
                     }))
             }),
         );
@@ -764,38 +766,13 @@ pub(super) fn battery(
         .gap_4()
         .child(summary)
         .children(sample.and_then(|sample| discharge_comparison(m, sample)))
-        .child(
-            section(m, "최근 60초 · 독립 측정 채널")
-                .child(hint(
-                    m,
-                    "각 채널은 따로 측정합니다. 배터리 전력의 양수는 충전, 음수는 방전입니다.",
-                ))
-                .child(charts),
-        )
-        .child(
-            section(m, "전원 정보")
-                .child(fact(
-                    m,
-                    "어댑터 정격 · 실측 아님",
-                    rating.map_or_else(
-                        || missing(gap),
-                        |(reading, stamp)| quantity(current_value(reading, stamp), 0, " W"),
-                    ),
-                ))
-                .children(
-                    rating.map(|(reading, stamp)| hint(m, reading_provenance(reading, stamp))),
-                )
-                .children(power.map(|power| {
-                    let sensors = match power.raw().sensors {
-                        SensorAccess::Off => "고급 센서 꺼짐".into(),
-                        SensorAccess::UnverifiedProfile => {
-                            "이 모델·OS 조합의 고급 센서가 아직 검증되지 않음".into()
-                        }
-                        SensorAccess::Connected => "고급 센서 연결됨".into(),
-                        SensorAccess::OpenFailed(r) => missing(r),
-                    };
-                    fact(m, "고급 센서", sensors)
-                }))
-                .child(hint(m, "콘센트 AC 전력은 측정하지 않습니다.")),
-        )
+        .child(section(m, "최근 60초").child(charts))
+        .child(section(m, "전원 정보").child(fact(
+            m,
+            flow_name(PowerPoint::AdapterRating),
+            rating.map_or_else(
+                || missing(gap),
+                |(reading, stamp)| quantity(current_value(reading, stamp), 0, " W"),
+            ),
+        )))
 }

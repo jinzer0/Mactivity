@@ -1,5 +1,10 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+#[path = "bundle/distribution.rs"]
+mod distribution;
+#[path = "bundle/updates.rs"]
+mod updates;
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -82,6 +87,7 @@ fn bundle_metadata_resolves_the_packaged_executable_and_icon() {
             .expect("declared icon resource must exist")
             .is_file()
     );
+    updates::check_assembled(&app);
 }
 
 #[test]
@@ -146,20 +152,7 @@ fn bundle_native_launch_rejects_a_missing_bundle() {
     let sandbox = BundleSandbox::new("missing");
     let missing = sandbox.0.join("Missing.app");
 
-    let output = Command::new("/usr/bin/open")
-        .arg("-n")
-        .arg(&missing)
-        .output()
-        .expect("the native bundle launcher must be available");
-
-    assert!(
-        !output.status.success(),
-        "native launch must reject a missing bundle"
-    );
-    assert!(
-        !output.stderr.is_empty(),
-        "rejection must include a diagnostic"
-    );
+    assert_native_launch_status(&sandbox, &missing, FILE_NOT_FOUND);
 }
 
 #[test]
@@ -199,20 +192,7 @@ fn bundle_native_launch_rejects_a_wrong_executable_path() {
     );
 
     // LaunchServices must reject this input; no installed bundle is modified.
-    let output = Command::new("/usr/bin/open")
-        .arg("-n")
-        .arg(&invalid)
-        .output()
-        .expect("the native bundle launcher must be available");
-
-    assert!(
-        !output.status.success(),
-        "native launch must reject the wrong executable path"
-    );
-    assert!(
-        !output.stderr.is_empty(),
-        "rejection must include a diagnostic"
-    );
+    assert_native_launch_status(&sandbox, &invalid, NO_EXECUTABLE);
 }
 
 #[test]
@@ -233,18 +213,35 @@ fn bundle_native_launch_rejects_a_missing_executable_resource() {
     )
     .expect("retain the real icon for the missing executable control");
 
-    let output = Command::new("/usr/bin/open")
-        .arg("-n")
-        .arg(&invalid)
-        .output()
-        .expect("the native bundle launcher must be available");
+    assert_native_launch_status(&sandbox, &invalid, NO_EXECUTABLE);
+}
 
+const FILE_NOT_FOUND: i32 = -43; // fnfErr
+const NO_EXECUTABLE: i32 = -10827; // kLSNoExecutableErr
+
+fn assert_native_launch_status(sandbox: &BundleSandbox, app: &Path, expected: i32) {
+    // `open` collapses unrelated failures to exit 1 and may hide the reason in localized text.
+    const LAUNCH: &str = r#"
+import CoreServices
+import Foundation
+
+let url = URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL
+var request = LSLaunchURLSpec(appURL: Unmanaged.passUnretained(url), itemURLs: nil,
+    passThruParams: nil, launchFlags: [.newInstance, .dontSwitch, .dontAddToRecents], asyncRefCon: nil)
+print(withExtendedLifetime(url) { LSOpenFromURLSpec(&request, nil) })
+"#;
+    let output = Command::new("/usr/bin/swift")
+        .arg("-module-cache-path")
+        .arg(sandbox.0.join("swift-cache"))
+        .args(["-e", LAUNCH])
+        .arg(app)
+        .output()
+        .expect("run the LaunchServices status probe with the macOS toolchain");
     assert!(
-        !output.status.success(),
-        "native launch must reject an absent declared executable"
+        output.status.success(),
+        "LaunchServices probe failed for {app:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        !output.stderr.is_empty(),
-        "rejection must include a diagnostic"
-    );
+    let status = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(status.trim().parse(), Ok(expected), "{app:?}: {status:?}");
 }

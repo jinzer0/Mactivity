@@ -283,7 +283,13 @@ impl RenderOnce for SettingsLayer {
             .p_3()
             .rounded(m.radius)
             .bg(m.surface)
-            .child(heading("갱신 간격"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(heading("갱신 간격"))
+                    .child(close),
+            )
             .children(CHOICES.iter().enumerate().map(|(index, choice)| {
                 let Some(controls) = &self.controls else {
                     return choice.exit_row(interval, cx).into_any_element();
@@ -299,18 +305,14 @@ impl RenderOnce for SettingsLayer {
                     })
                     .into_any_element()
             }))
-            .when(interval == CHOICES[0].interval, |d| {
-                d.child(hint(
-                    m,
-                    "0.1초 간격은 CPU 사용량과 배터리 소모를 늘릴 수 있습니다.",
-                ))
-            })
             .when(self.presentation.save_failed, |d| {
-                let message = hint(m, "갱신 간격을 저장하지 못해 이 실행에서만 적용됩니다.");
+                let text = "갱신 간격을 저장하지 못했습니다.";
+                let message = hint(m, text);
                 d.child(if self.controls.is_some() {
                     message
                         .id("interval-save-error")
                         .role(Role::Status)
+                        .aria_label(text)
                         .test_support()
                         .into_any_element()
                 } else {
@@ -350,13 +352,6 @@ impl RenderOnce for SettingsLayer {
             .max_w_96()
             .gap_3()
             .p_4()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_2xl().font_weight(FontWeight::BOLD).child("설정"))
-                    .child(close),
-            )
             .child(choices)
             .children(self.presentation.menu.map(|menu| {
                 menu.render(m, self.controls.as_ref().map(|controls| &controls.on_event))

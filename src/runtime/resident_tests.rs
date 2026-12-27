@@ -120,6 +120,12 @@ fn diagnosis_resident_windows(cx: &mut TestAppContext) {
     drive(cx, mini, |window, _| {
         assert_eq!(window.find("mini-cpu").value(), Some("40%"));
         assert_eq!(window.find("mini-ram").value(), Some("50%"));
+        let leader = window.find("mini-cpu-leader:/Fixture/Browser.app");
+        assert!(leader.visible());
+        assert_eq!(
+            leader.label().unwrap().split('·').nth(2).map(str::trim),
+            Some("24%")
+        );
     });
     drive(cx, first, |window, _| window.remove_window());
     assert_eq!(cx.update(|cx| cx.windows()), [mini]);
@@ -172,7 +178,8 @@ fn diagnosis_resident_windows(cx: &mut TestAppContext) {
     menu.shows("RAM 51%", None, true);
     drive(cx, mini, |window, cx| {
         let leader = "mini-cpu-leader:/Fixture/Editor.app";
-        assert!(window.find(leader).label().unwrap().contains("32.0%"));
+        let label = window.find(leader).label().unwrap().to_owned();
+        assert_eq!(label.split('·').nth(2).map(str::trim), Some("32%"));
         window.click(leader, cx);
     });
     let reopened = cx.update(|cx| {

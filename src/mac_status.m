@@ -61,7 +61,7 @@ int32_t mactivity_status_render(uint64_t token, const char *title, const char *d
             menu.autoenablesItems = NO;
             status_detail = [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
             status_detail.enabled = NO;
-            add_action(menu, @"Dashboard 열기", 1);
+            add_action(menu, @"대시보드 열기", 1);
             mini_action = add_action(menu, @"미니 창 열기", 2);
             add_action(menu, @"설정…", 3);
             [menu addItem:NSMenuItem.separatorItem];

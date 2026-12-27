@@ -1,8 +1,8 @@
 use super::{
     metric_motion::progress,
     visual::{
-        Metrics, TraceUnit, fact, fact_with_value, heading, hint, missing, number,
-        reading_provenance, scalar, section, system, trace, transfer, transfer_rate, window_text,
+        Metrics, TraceUnit, fact, fact_with_value, heading, hint, missing, number, scalar, section,
+        system, trace, transfer, transfer_rate,
     },
 };
 use crate::dashboard_model::{DashboardSample, Resource, TrendKey, current_value};
@@ -78,7 +78,7 @@ impl RouteFeedback {
 }
 
 pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Option<f32>) -> Div {
-    let mut route = section(m, "기본 물리 경로");
+    let mut route = section(m, "기본 연결");
     let mut other = None;
     match system(sample) {
         Observation::Measured(native)
@@ -117,7 +117,7 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Optio
                 value.into_any_element()
             };
             route = route.child(
-                fact_with_value(m, "기본 경로 물리 인터페이스", value)
+                fact_with_value(m, "인터페이스", value)
                     .id("network-default-interface")
                     .role(Role::Label)
                     .aria_value(label)
@@ -126,7 +126,8 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Optio
             let interface = |id: &String| {
                 let scope = TransferScope::Interface(id.clone());
                 let data = native.transfers.iter().find(|t| t.incoming.scope == scope);
-                transfer(m, scope, data, sample)
+                let title = (Some(id) != primary).then(|| id.clone());
+                transfer(m, scope, title, data, sample)
             };
             if let Some(id) = primary {
                 route = route.child(interface(id));
@@ -138,33 +139,20 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Optio
                 .filter(|id| Some(*id) != primary)
                 .peekable();
             if remaining.peek().is_some() {
-                other = Some(
-                    section(m, "그 외 활성 인터페이스")
-                        .child(hint(
-                            m,
-                            "VPN과 기반 인터페이스의 전송량은 합산하지 않습니다.",
-                        ))
-                        .children(remaining.map(interface)),
-                );
+                other = Some(section(m, "기타 인터페이스").children(remaining.map(interface)));
             }
         }
         Observation::Missing(reason) => route = route.child(hint(m, missing(reason))),
     }
     v_flex()
         .gap_4()
-        .child(route.child(hint(
-            m,
-            "이 물리 인터페이스를 지나는 전체 트래픽입니다. 누적량은 인터페이스 카운터 값이며, 속도는 실제 측정 구간의 증가량을 초당으로 환산한 값입니다.",
-        )))
+        .child(route)
         .child(app_transfers(sample, m))
         .children(other)
 }
 
 fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
-    let mut body = section(m, "앱별 전송").child(hint(
-        m,
-        "같은 앱으로 확인된 프로세스의 초당 전송량입니다. 인터페이스별 사용량이나 물리 경로의 점유율이 아닙니다.",
-    ));
+    let body = section(m, "앱별 전송 속도");
     let Some(sample) = sample else {
         return body.child(hint(m, missing(Missing::Pending)));
     };
@@ -181,7 +169,23 @@ fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
         })
         .peekable();
     if apps.peek().is_none() {
-        body = body.child(hint(m, "소속을 확인한 실행 중인 앱이 없습니다."));
+        return body.child(hint(m, "표시할 앱 없음"));
+    }
+
+    let rate_at = |reading| current_value(reading, sample.stamp());
+    if apps.clone().all(|(app, _)| {
+        let usage = app.activity().usage();
+        [&usage.received, &usage.sent]
+            .into_iter()
+            .all(|reading| matches!(rate_at(reading), Observation::Missing(Missing::Unsupported)))
+    }) {
+        return body.child(
+            hint(m, "미지원")
+                .id("app-network-status")
+                .role(Role::Status)
+                .aria_label("앱별 전송 속도 미지원")
+                .test_support(),
+        );
     }
 
     body.children(apps.map(|(app, path)| {
@@ -205,29 +209,16 @@ fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
             .py_2()
             .child(heading(app.name().to_owned()))
             .children(channels.map(|(id, label, reading, key)| {
-                let value = current_value(reading, sample.stamp());
-                let unsupported = matches!(value, Observation::Missing(Missing::Unsupported));
-                let text = if unsupported {
-                    "— · 검증된 앱 프로세스 카운터 없음".into()
-                } else {
-                    transfer_rate(value)
-                };
-                let timeline = (!unsupported).then(|| sample.timeline(&key(app.owner().clone())));
-                let last = timeline
-                    .as_ref()
-                    .and_then(|t| t.points().iter().rfind(|p| scalar(p.value()).is_some()));
-                let provenance = if scalar(value).is_some() {
-                    Some(reading_provenance(reading, sample.stamp()))
-                } else {
-                    last.map(|p| {
-                        format!(
-                            "마지막 추세 표본 · {} · {}",
-                            p.source(),
-                            window_text(p.window(), sample.stamp()),
-                        )
-                    })
-                };
-                let has_history = last.is_some();
+                let value = rate_at(reading);
+                let text = transfer_rate(value);
+                let timeline = (!matches!(value, Observation::Missing(Missing::Unsupported)))
+                    .then(|| sample.timeline(&key(app.owner().clone())))
+                    .filter(|timeline| {
+                        timeline
+                            .points()
+                            .iter()
+                            .any(|p| scalar(p.value()).is_some())
+                    });
                 v_flex()
                     .id(id)
                     .gap_1()
@@ -239,8 +230,7 @@ fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
                             .aria_value(text)
                             .test_support(),
                     )
-                    .children(provenance.map(|text| hint(m, text)))
-                    .children(timeline.filter(|_| has_history).map(|t| {
+                    .children(timeline.map(|t| {
                         trace(
                             m,
                             t,

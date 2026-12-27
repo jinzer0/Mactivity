@@ -1,8 +1,13 @@
 use super::{
     DashboardView,
-    visual::{Metrics, fact_with_value, hint, number, section, transfer_rate, with_reason},
+    visual::{
+        Metrics, fact_with_value, hint, measurement_text, megabytes, number, percent, section,
+        transfer_rate, with_reason,
+    },
 };
-use crate::dashboard_model::{AppPresentation, DashboardSample, Resource, SortMode, current_value};
+use crate::dashboard_model::{
+    AppPresentation, DashboardSample, Resource, SortMode, current_value, missing_text,
+};
 use gpui_kit::component::{Icon, IconName, Selectable, Sizable, button::Button, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -87,39 +92,75 @@ impl DashboardView {
 }
 
 pub(super) fn app_totals(m: Metrics, app: &AppPresentation, sample: &DashboardSample) -> Div {
+    use mactivity::metrics::Observation;
     let activity = app.activity();
     let usage = activity.usage();
     let stamp = sample.stamp();
-    let cpu = with_reason(activity.value(Resource::Cpu), activity.text(Resource::Cpu));
-    let memory = with_reason(
-        current_value(&usage.footprint, stamp),
-        activity.text(Resource::Ram),
-    );
-    let read = transfer_rate(current_value(&usage.read, stamp));
-    let write = transfer_rate(current_value(&usage.written, stamp));
+    let cpu = activity.value(Resource::Cpu);
+    let memory = current_value(&usage.footprint, stamp);
+    let read = current_value(&usage.read, stamp);
+    let write = current_value(&usage.written, stamp);
+    let states = [
+        cpu.map(|_| ()),
+        memory.map(|_| ()),
+        read.map(|_| ()),
+        write.map(|_| ()),
+    ];
+    let shared = match states[0] {
+        Observation::Partial { reason, .. } if states.iter().all(|s| *s == states[0]) => {
+            Some(reason)
+        }
+        _ => None,
+    };
+    let rate = |value| match value {
+        Observation::Measured(n) | Observation::Partial { subtotal: n, .. } => {
+            transfer_rate(Observation::Measured(n))
+        }
+        Observation::Missing(_) => "—".into(),
+    };
     v_flex()
         .gap_1()
-        .child(hint(m, "앱 합계").font_weight(FontWeight::SEMIBOLD))
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .child(hint(m, "앱 합계").font_weight(FontWeight::SEMIBOLD))
+                .children(shared.map(|reason| {
+                    let status = format!("일부 측정 · {}", missing_text(reason));
+                    hint(m, status.clone())
+                        .id("app-total-status")
+                        .role(Role::Status)
+                        .aria_label(status)
+                        .test_support()
+                })),
+        )
         .child(
             h_flex().flex_wrap().gap_x_3().gap_y_1().children(
                 [
-                    ("app-total-cpu", "CPU", cpu),
-                    ("app-total-memory", "메모리", memory),
-                    ("app-total-read", "논리 읽기", read),
-                    ("app-total-write", "논리 쓰기", write),
+                    ("app-total-cpu", "CPU", measurement_text(cpu, percent)),
+                    (
+                        "app-total-memory",
+                        "메모리",
+                        measurement_text(memory, megabytes),
+                    ),
+                    ("app-total-read", "읽기", rate(read)),
+                    ("app-total-write", "쓰기", rate(write)),
                 ]
-                .map(|(id, label, value)| {
+                .into_iter()
+                .zip(states)
+                .map(|((id, label, text), state)| {
+                    let value = with_reason(state, text.clone());
+                    let visible = if shared.is_some() {
+                        text
+                    } else {
+                        value.clone()
+                    };
                     h_flex()
                         .min_w_0()
                         .flex_wrap()
                         .gap_1()
                         .child(hint(m, label))
-                        .child(measured_value(
-                            number(value.clone()).text_xs(),
-                            id,
-                            label,
-                            value,
-                        ))
+                        .child(measured_value(number(visible).text_xs(), id, label, value))
                 }),
             ),
         )
@@ -130,17 +171,13 @@ pub(super) fn cpu_duration(m: Metrics, sample: Option<&DashboardSample>) -> Opti
     Some(measured_fact(
         m,
         "cpu-high-duration",
-        "CPU 85% 이상 연속",
+        "CPU 85% 이상 유지",
         format!("{}초", elapsed.as_secs()),
     ))
 }
 
-pub(super) fn pressure_text(sample: Option<&DashboardSample>) -> String {
-    use mactivity::metrics::{Missing, Observation};
-    let pressure = sample.map_or(
-        Observation::Missing(Missing::Pending),
-        DashboardSample::memory_pressure,
-    );
+pub(super) fn pressure_text(pressure: mactivity::metrics::Observation<MemoryPressure>) -> String {
+    use mactivity::metrics::Observation;
     let text = match pressure {
         Observation::Measured(pressure)
         | Observation::Partial {
@@ -158,18 +195,18 @@ pub(super) fn pressure_text(sample: Option<&DashboardSample>) -> String {
 pub(super) fn discharge_comparison(m: Metrics, sample: &DashboardSample) -> Option<Div> {
     let watts = sample.discharge_watts()?;
     Some(
-        section(m, "배터리 방전 비교")
+        section(m, "배터리 방전")
             .child(measured_fact(
                 m,
                 "battery-discharge-current",
-                "현재 방전",
+                "현재",
                 format!("{watts:.1} W"),
             ))
             .children(sample.discharge_average_watts().map(|average| {
                 measured_fact(
                     m,
                     "battery-discharge-average",
-                    "직전 연속 60초 평균",
+                    "최근 60초 평균",
                     format!("{average:.1} W"),
                 )
             })),

@@ -10,9 +10,14 @@ mod overview;
 mod power_flow;
 mod settings;
 mod storage;
+#[cfg(all(test, debug_assertions))]
+mod visibility_tests;
 mod visual;
+#[cfg(all(test, debug_assertions))]
+mod visual_regression;
 
 use crate::dashboard_model::{ClockError, DashboardSample, Resource, RingBand, Tab, WindowState};
+use crate::live::Interruption;
 use core_motion::{CoreMotion, fraction};
 use gpui_kit::component::{
     Disableable, Icon, IconName, Selectable, Sizable,
@@ -72,6 +77,7 @@ pub(crate) struct DashboardView {
     _search_events: [Subscription; 3],
     rows: BTreeMap<Owner, FocusHandle>,
     latest: Option<Arc<Result<DashboardSample, ClockError>>>,
+    interruption: Option<Interruption>,
     core_motion: CoreMotion,
     rings: [MetricTransition; 3],
     power_recovery: RecoveryFade,
@@ -99,11 +105,31 @@ pub(crate) struct DashboardView {
 impl EventEmitter<DashboardEvent> for DashboardView {}
 
 impl DashboardView {
+    #[cfg(all(test, debug_assertions))]
     pub(crate) fn clear_snapshot(&mut self, cx: &mut Context<Self>) {
-        self.history.clear();
+        self.clear_live(None, cx);
+    }
+
+    pub(crate) fn clear_live(&mut self, reason: Option<Interruption>, cx: &mut Context<Self>) {
+        self.interruption = reason;
         self.update_detail_feedback(None, cx);
         self.route_feedback.clear();
-        self.latest = None;
+        self.latest = match reason {
+            Some(Interruption::Delayed(end)) => end.map(|stamp| {
+                // The history cursor takes its endpoint from sample(). Keep
+                // only that timestamp, never a current app or measurement.
+                self.history.observe(stamp);
+                Arc::new(
+                    crate::dashboard_model::DashboardStream::default()
+                        .present(crate::dashboard_model::ProducerFrame::new(stamp)),
+                )
+            }),
+            Some(Interruption::Stopped) | None => {
+                self.history.clear();
+                None
+            }
+        };
+        self.refresh_history_chart(cx);
         self.core_motion = CoreMotion::default();
         self.rings = Default::default();
         self.power_recovery = RecoveryFade::default();
@@ -156,6 +182,7 @@ impl DashboardView {
             _search_events: search_events,
             rows: BTreeMap::new(),
             latest: None,
+            interruption: None,
             core_motion: CoreMotion::default(),
             rings: Default::default(),
             power_recovery: RecoveryFade::default(),
@@ -173,10 +200,11 @@ impl DashboardView {
             }),
             _motion_visibility: cx.observe_window_visibility(
                 window,
-                |this, visibility, window, _| {
+                |this, visibility, window, cx| {
                     this.window_visible = visibility.is_visible();
                     this.detail_feedback.clear_cue();
                     this.route_feedback.cancel();
+                    this.history_visibility_changed(cx);
                     if this.window_visible {
                         window.refresh();
                     }
@@ -278,7 +306,10 @@ impl DashboardView {
             }
         }
         let sample = update.as_ref().as_ref().ok();
-        let duration = if self.allows_motion(cx) {
+        let animate = self.window_visible && self.allows_motion(cx);
+        // At 10 Hz the samples already animate the meters. Interpolating each
+        // change also repaints every chart between consecutive readings.
+        let duration = if self.interval.as_millis() > 100 && animate {
             self.interval
                 .duration()
                 .mul_f32(0.75)
@@ -292,11 +323,15 @@ impl DashboardView {
         if self.window_visible {
             self.update_detail_feedback(sample, cx);
         }
-        let animate_route =
-            self.state.tab() == Tab::Network && self.window_visible && self.allows_motion(cx);
+        let animate_route = self.state.tab() == Tab::Network && animate;
         self.route_feedback.update(sample, now, animate_route);
+        self.interruption = None;
         self.latest = Some(update);
-        cx.notify();
+        // The visibility observer refreshes the window with the latest sample on restore.
+        if self.window_visible {
+            self.refresh_history_chart(cx);
+            cx.notify();
+        }
     }
 
     fn allows_motion(&self, cx: &App) -> bool {
@@ -575,13 +610,16 @@ impl Render for DashboardView {
         let tab = self.state.tab();
         let metrics = Metrics::new(window, cx).with_motion(window, cx, self);
         let narrow = metrics.stacked(window);
-        let page = match (tab, self.sample()) {
+        let live = self.sample().filter(|_| self.interruption.is_none());
+        let page = match (tab, live) {
             (Tab::Dashboard, sample) => self
                 .overview(sample, narrow, metrics, cx)
                 .into_any_element(),
-            (Tab::Battery, sample) => {
-                overview::battery(sample, narrow, metrics, self.allows_motion(cx))
-                    .into_any_element()
+            (Tab::Battery, _) => {
+                overview::battery(self, narrow, metrics, self.allows_motion(cx)).into_any_element()
+            }
+            (Tab::Network | Tab::Storage, _) if self.interruption.is_some() => {
+                Empty.into_any_element()
             }
             (Tab::Network, sample) => {
                 let feedback = (window.is_visible() && self.allows_motion(cx))
@@ -622,7 +660,7 @@ impl Render for DashboardView {
                         }
                     })),
             )
-            .child(hint(metrics, "이 실행에서만 적용"));
+            .child(hint(metrics, "앱을 종료하면 꺼짐"));
         let rail = v_flex()
             .w(visual::RAIL_WIDTH)
             .flex_shrink_0()
@@ -650,7 +688,6 @@ impl Render for DashboardView {
                             .child("Mactivity"),
                     ),
             )
-            .child(hint(metrics, "모니터링").px_2().pt_3().pb_1())
             .children(Tab::ALL.into_iter().map(|target| {
                 Button::new(format!("nav-{}", tab_name(target)))
                     .ghost()
@@ -674,10 +711,11 @@ impl Render for DashboardView {
             }))
             .child(div().flex_1())
             .child(sensors);
-        let status = match self.latest.as_deref() {
-            None => Some("측정 대기 중"),
-            Some(Err(_)) => Some("표본 시각 오류 · 다음 측정 대기 중"),
-            Some(Ok(_)) => None,
+        let status = match (self.interruption, self.latest.as_deref()) {
+            (Some(reason), _) => Some(reason.message()),
+            (None, None) => Some("측정 중"),
+            (None, Some(Err(_))) => Some("갱신 지연"),
+            (None, Some(Ok(_))) => None,
         };
         let cadence = interval_label(self.interval);
         let settings = self.settings.render(
@@ -693,9 +731,13 @@ impl Render for DashboardView {
             .px_6()
             .pt_3()
             .when(!metrics.compact, |d| d.px_7().pt_6())
-            .child(title(tab_name(tab)))
+            .child(title(if self.settings.is_open() {
+                "설정"
+            } else {
+                tab_name(tab)
+            }))
             .child(
-                hint(metrics, format!("갱신 간격 · {cadence}"))
+                hint(metrics, format!("{cadence} 간격"))
                     .id("sampling-interval")
                     .role(Role::Label)
                     .aria_value(cadence)
@@ -712,6 +754,7 @@ impl Render for DashboardView {
                 hint(metrics, status)
                     .id("sample-status")
                     .role(Role::Status)
+                    .aria_label(status)
                     .test_support(),
             );
         }
@@ -766,6 +809,7 @@ impl Render for DashboardView {
                 if !this.settings.is_open()
                     && !this.history.is_open()
                     && let Some(resource) = this.resource()
+                    && this.interruption.is_none()
                     && this.sample().is_some()
                 {
                     this.search_for(resource)
@@ -801,13 +845,13 @@ impl Render for DashboardView {
 
 fn tab_name(tab: Tab) -> &'static str {
     match tab {
-        Tab::Dashboard => "Dashboard",
+        Tab::Dashboard => "대시보드",
         Tab::Cpu => "CPU",
         Tab::Gpu => "GPU",
         Tab::Ram => "RAM",
-        Tab::Battery => "Battery",
-        Tab::Network => "Network",
-        Tab::Storage => "Storage",
+        Tab::Battery => "배터리",
+        Tab::Network => "네트워크",
+        Tab::Storage => "저장 공간",
     }
 }
 
@@ -1152,10 +1196,9 @@ mod tests {
             })
             .unwrap();
         }
-        for (second, step, expected) in [
-            (1, Some(100), "P1 · 100%"),
-            (2, None, "P1 · — · 측정할 수 없음"),
-        ] {
+        for (second, step, expected) in
+            [(1, Some(100), "P1 · 100%"), (2, None, "P1 · — · 측정 불가")]
+        {
             fixture.set_next(FixtureStep::Rings(step));
             publish(cx, &view, &mut fixture, at + Duration::from_secs(second));
             cx.update_window(window, |_, window, cx| {
@@ -1206,7 +1249,7 @@ mod tests {
         assert!((meter(cx, "P1 · 50%").unwrap() - 0.5).abs() < 0.01);
         fixture.set_next(FixtureStep::Rings(None));
         publish(cx, &view, &mut fixture, at + Duration::from_secs(3));
-        assert_eq!(meter(cx, "P1 · — · 측정할 수 없음"), None);
+        assert_eq!(meter(cx, "P1 · — · 측정 불가"), None);
         fixture.set_next(FixtureStep::Rings(Some(10)));
         publish(cx, &view, &mut fixture, at + Duration::from_secs(4));
         assert!((meter(cx, "P1 · 10%").unwrap() - 0.1).abs() < 0.02);
@@ -1214,6 +1257,22 @@ mod tests {
         fixture.set_next(FixtureStep::Rings(Some(60)));
         publish(cx, &view, &mut fixture, at + Duration::from_secs(5));
         assert!((meter(cx, "P1 · 60%").unwrap() - 0.6).abs() < 0.01);
+
+        cx.update(|cx| cx.set_reduce_motion(false));
+        cx.update_window(window, |_, window, cx| {
+            window.press("cmd-,", cx);
+            window.click("interval-100", cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        fixture.set_next(FixtureStep::Rings(Some(20)));
+        publish(cx, &view, &mut fixture, at + Duration::from_millis(5_100));
+        let fast = meter(cx, "P1 · 20%").unwrap();
+        assert!(
+            (fast - 0.2).abs() < 0.01,
+            "at 10 Hz the first frame should match the reading, got {fast}"
+        );
     }
 
     #[gpui_kit::test]
@@ -1277,16 +1336,16 @@ mod tests {
         publish(cx, &view, &mut fixture, at);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("view-title").label(), Some("Dashboard"));
+            assert_eq!(window.find("view-title").label(), Some("대시보드"));
             assert!(window.find("cpu-ring").label().unwrap().contains("40%"));
             for (key, title) in [
                 ("cmd-2", "CPU"),
                 ("cmd-3", "GPU"),
                 ("cmd-4", "RAM"),
-                ("cmd-5", "Battery"),
-                ("cmd-6", "Network"),
-                ("cmd-7", "Storage"),
-                ("cmd-1", "Dashboard"),
+                ("cmd-5", "배터리"),
+                ("cmd-6", "네트워크"),
+                ("cmd-7", "저장 공간"),
+                ("cmd-1", "대시보드"),
             ] {
                 window.press(key, cx);
                 assert_eq!(window.find("view-title").label(), Some(title));
@@ -1445,7 +1504,7 @@ mod tests {
                     .find("selected-process")
                     .label()
                     .unwrap()
-                    .contains("측정 권한 없음")
+                    .contains("권한 없음")
             );
             assert!(
                 window
@@ -1533,7 +1592,7 @@ mod tests {
         publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
         let missing = label(cx);
         assert!(
-            missing.contains("Mac 소비 —")
+            missing.contains("Mac 소비전력 —")
                 && !missing.contains("35 W")
                 && !missing.contains("100 W")
         );
@@ -1550,7 +1609,7 @@ mod tests {
                 .present(crate::dashboard_model::ProducerFrame::new(stamp).with_power(zero_power)),
         );
         cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
-        assert!(label(cx).contains("Mac 소비 0 W"));
+        assert!(label(cx).contains("Mac 소비전력 0 W"));
         let result = Arc::new(
             stream.present(crate::dashboard_model::ProducerFrame::new(Stamp {
                 at: at + Duration::from_secs(3),
@@ -1558,7 +1617,7 @@ mod tests {
             })),
         );
         cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
-        assert!(label(cx).contains("전원 상태 확인 중"));
+        assert!(label(cx).contains("전원 —"));
     }
 
     #[gpui_kit::test]
@@ -1814,7 +1873,7 @@ mod tests {
                                 && (width(&b_read) - 2. * width(&a_read)).abs() <= 1.
                         );
                     } else {
-                        assert_eq!(a_read.value(), Some("— · 측정 권한 없음"));
+                        assert_eq!(a_read.value(), Some("— · 권한 없음"));
                     }
                     assert!(
                         width(&b_write) > 1.
@@ -1906,30 +1965,23 @@ mod tests {
         let mut fixture = FixtureStream::new(FixtureKind::PowerTransitions);
         for (second, expected) in [
             (0, ["52.0 W", "29.0 W", "17.0 W"]),
-            (1, ["— · 측정할 수 없음", "12.0 W", "-12.0 W"]),
-            (
-                2,
-                [
-                    "— · 측정할 수 없음",
-                    "— · 지원하지 않는 측정",
-                    "— · 측정할 수 없음",
-                ],
-            ),
+            (1, ["— · 측정 불가", "12.0 W", "-12.0 W"]),
+            (2, ["— · 측정 불가", "— · 미지원", "— · 측정 불가"]),
         ] {
             publish(cx, &view, &mut fixture, at + Duration::from_secs(second));
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 window.press("cmd-5", cx);
-                for ((channel, source), reading) in [
-                    ("battery-dc-input", "fixture:dc-input"),
-                    ("battery-consumption", "fixture:whole-mac"),
-                    ("battery-flow", "fixture:battery-terminal"),
+                for ((channel, label), reading) in [
+                    ("battery-dc-input", "어댑터 입력"),
+                    ("battery-consumption", "Mac 소비전력"),
+                    ("battery-flow", "배터리 충·방전"),
                 ]
                 .into_iter()
                 .zip(expected)
                 {
                     let target = window.find(channel);
-                    assert_eq!(target.label(), Some(source));
+                    assert_eq!(target.label(), Some(label));
                     assert_eq!(target.value(), Some(reading));
                 }
                 if second == 1 {
@@ -2002,13 +2054,16 @@ mod tests {
                 Some("fixture-en0")
             );
             for (scope, receive, send) in [
-                ("transfer-fixture-en0", "0.00 MB/s", "— · 측정 권한 없음"),
+                ("transfer-fixture-en0", "0.00 MB/s", "— · 권한 없음"),
                 ("transfer-fixture-utun0", "9.00 MB/s", "7.00 MB/s"),
             ] {
                 let interface = window.within(scope);
-                for (id, expected) in [("network-receive", receive), ("network-send", send)] {
+                for (id, label, expected) in [
+                    ("network-receive", "수신", receive),
+                    ("network-send", "송신", send),
+                ] {
                     let rate = interface.find(id);
-                    assert_eq!(rate.label(), Some("fixture:detail"));
+                    assert_eq!(rate.label(), Some(label));
                     assert_eq!(rate.value(), Some(expected));
                 }
             }
@@ -2050,7 +2105,7 @@ mod tests {
             assert!(channels.iter().all(|trace| {
                 trace
                     .label()
-                    .is_some_and(|text| text.contains("· 1개 측정점 ·"))
+                    .is_some_and(|text| text.contains("· 측정 1회 ·"))
             }));
         })
         .unwrap();
@@ -2092,12 +2147,12 @@ mod tests {
                     Some("600.0 / 1000.0 GB 남음")
                 );
             }
-            for (id, value) in [
-                ("physical-read-7", "5.00 MB/s"),
-                ("physical-write-7", "— · 지원하지 않는 측정"),
+            for (id, label, value) in [
+                ("physical-read-7", "읽기", "5.00 MB/s"),
+                ("physical-write-7", "쓰기", "— · 미지원"),
             ] {
                 let reading = window.find(id);
-                assert_eq!(reading.label(), Some("fixture:detail"));
+                assert_eq!(reading.label(), Some(label));
                 assert_eq!(reading.value(), Some(value));
             }
         })

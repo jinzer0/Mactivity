@@ -1,5 +1,7 @@
 mod edge;
 mod failure;
+mod instance;
+mod recovery;
 
 use super::*;
 use std::{

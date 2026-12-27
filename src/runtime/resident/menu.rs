@@ -1,22 +1,20 @@
 use super::MonitorSession;
 use crate::{
     dashboard::{MenuChange, MenuSettings, mini},
-    preferences::diagnosis::{MenuMetric, StoreStatus},
+    preferences::diagnosis::MenuMetric,
 };
 use gpui_kit::App;
 use mactivity::mac_status::{MacStatus, MenuAction, MenuPresentation, PlatformError};
 use std::io;
 
-const MENU_UNAVAILABLE: &str =
-    "메뉴 막대를 사용할 수 없습니다. Dashboard를 닫으면 측정을 종료합니다.";
-const RESTORE_FAILED: &str = "Dashboard를 열지 못해 메뉴 막대 항목을 유지합니다.";
+const MENU_UNAVAILABLE: &str = "메뉴 막대 사용 불가 · 창을 닫으면 종료";
+const RESTORE_FAILED: &str = "대시보드 열기 실패 · 메뉴 막대 유지";
 
 pub(in crate::runtime) struct Menu {
     native: Option<Result<MacStatus, PlatformError>>,
     installed: bool,
     metric: MenuMetric,
     persistent: bool,
-    save_pending: bool,
     save_failed: bool,
     message: Option<&'static str>,
     #[cfg(all(test, debug_assertions))]
@@ -30,7 +28,6 @@ impl Menu {
             installed: false,
             metric: MenuMetric::default(),
             persistent,
-            save_pending: false,
             save_failed: false,
             message: None,
             #[cfg(all(test, debug_assertions))]
@@ -85,36 +82,19 @@ impl MonitorSession {
         match monitor.binding.session().diagnosis() {
             Ok(snapshot) => {
                 monitor.resident.menu.metric = snapshot.preferences.menu_metric;
-                monitor.resident.menu.save_failed =
-                    matches!(snapshot.status, StoreStatus::Failed(_));
                 if snapshot.preferences.show_menu {
                     Self::install_menu(cx);
                 }
             }
             Err(_) => monitor.resident.menu.save_failed = true,
         }
-        Self::report_menu_settings(cx);
+        Self::report_consent(cx);
     }
 
-    pub(in crate::runtime) fn menu_settings(&self) -> MenuSettings {
+    pub(in crate::runtime) fn menu_settings(&self, write_failed: bool) -> MenuSettings {
         let menu = &self.resident.menu;
         MenuSettings::new(menu.installed, menu.metric, self.resident.can_stay_open)
-            .with_feedback(menu.message, menu.save_failed)
-    }
-
-    pub(in crate::runtime) fn settings_opened(cx: &mut App) {
-        let monitor = cx.global_mut::<Self>();
-        let menu = &mut monitor.resident.menu;
-        if menu.save_pending {
-            let status = monitor
-                .binding
-                .session()
-                .diagnosis()
-                .map(|snapshot| snapshot.status);
-            menu.save_pending = matches!(status, Ok(StoreStatus::Saving));
-            menu.save_failed = matches!(status, Ok(StoreStatus::Failed(_)) | Err(_));
-        }
-        Self::report_menu_settings(cx);
+            .with_feedback(menu.message, menu.save_failed || write_failed)
     }
 
     pub(crate) fn change_menu(change: MenuChange, cx: &mut App) {
@@ -131,7 +111,7 @@ impl MonitorSession {
                 if cx.global::<Self>().dashboard.is_none() && !Self::show_dashboard(cx) {
                     cx.global_mut::<Self>().resident.menu.message = Some(RESTORE_FAILED);
                     Self::refresh_menu(cx);
-                    Self::report_menu_settings(cx);
+                    Self::report_consent(cx);
                     return;
                 }
                 let monitor = cx.global_mut::<Self>();
@@ -147,7 +127,7 @@ impl MonitorSession {
             }
         }
         cx.global_mut::<Self>().save_menu_preferences();
-        Self::report_menu_settings(cx);
+        Self::report_consent(cx);
     }
 
     pub(in crate::runtime) fn refresh_menu(cx: &mut App) -> bool {
@@ -171,7 +151,7 @@ impl MonitorSession {
         let detail = if restore_failed {
             Some(RESTORE_FAILED)
         } else {
-            reason
+            monitor.collection_status().or(reason)
         };
         let presentation = MenuPresentation {
             title: &title,
@@ -197,7 +177,7 @@ impl MonitorSession {
                 if monitor.dashboard.is_none() && !Self::show_dashboard(cx) {
                     Self::request_quit(cx);
                 } else {
-                    Self::report_menu_settings(cx);
+                    Self::report_consent(cx);
                 }
                 false
             }
@@ -251,16 +231,7 @@ impl MonitorSession {
                 preferences.menu_metric = menu.metric;
                 session.set_diagnosis_preferences(preferences)
             });
-            menu.save_pending = submitted.is_ok();
             menu.save_failed = submitted.is_err();
-        }
-    }
-
-    fn report_menu_settings(cx: &mut App) {
-        let monitor = cx.global::<Self>();
-        let settings = monitor.menu_settings();
-        if let Some(view) = monitor.view() {
-            view.update(cx, |view, cx| view.report_menu(settings, cx));
         }
     }
 }

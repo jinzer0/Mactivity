@@ -1,0 +1,242 @@
+//! Check the destination first, then compare real production paint. Rust's test
+//! workers can't construct MacPlatform (main thread only), so use GPUI's fixed
+//! test text metrics without glyphs. Icons, paths and quads use real Metal.
+mod destinations;
+
+use super::{ConsentSettings, DashboardView, MenuSettings, mini::MiniView};
+use crate::{
+    fixtures::{FixtureKind, FixtureStream},
+    live::LiveFeed,
+    preferences::diagnosis::MenuMetric,
+    runtime::MonitorSession,
+};
+use gpui_kit::{
+    AnyWindowHandle, AppContext, Bounds, Entity, HeadlessAppContext, Image, ImageFormat,
+    NoopTextSystem, WindowBounds, WindowOptions,
+    assets::AllAssets,
+    component::{Theme, ThemeMode},
+    platform::current_headless_renderer,
+    px, size,
+    test::TestWindowExt,
+};
+use mactivity::{mac_status::LoginStatus, metrics::Stamp};
+use std::{fs, sync::Arc, time::Duration};
+
+// Allow minor channel rounding and isolated antialiasing differences. Keep the
+// budget absolute: even a single missing 8pt legend dot covers ~200 pixels at 2x.
+const CHANNEL_TOLERANCE: u8 = 6;
+const PIXEL_BUDGET: usize = 48;
+
+const THEMES: [(&str, ThemeMode); 2] = [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)];
+
+fn headless(mode: ThemeMode) -> HeadlessAppContext {
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(NoopTextSystem::new()),
+        Arc::new(AllAssets),
+        current_headless_renderer,
+    );
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        DashboardView::bind_keys(cx);
+        Theme::change(mode, None, cx);
+        cx.set_reduce_motion(true);
+    });
+    cx
+}
+
+fn dashboard(
+    cx: &mut HeadlessAppContext,
+    (width, height): (u16, u16),
+    feed: Option<&LiveFeed>,
+) -> (AnyWindowHandle, Entity<DashboardView>) {
+    cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(f32::from(width)), px(f32::from(height))),
+                ))),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                cx.new(|cx| {
+                    DashboardView::new(window, cx)
+                        .with_history(feed.map(|feed| feed.session().clone()))
+                })
+            },
+        )
+    })
+    .expect("open virtual dashboard with headless Metal")
+}
+
+#[test]
+fn overview_matches_offscreen_pixels() {
+    let mut failures = Vec::new();
+    for (name, mode) in THEMES {
+        for (viewport, kind) in [
+            ((1100, 720), FixtureKind::Cpu40),
+            ((720, 600), FixtureKind::Cpu40),
+            ((1100, 900), FixtureKind::EighteenCores),
+        ] {
+            let mut cx = headless(mode);
+            let (handle, view) = dashboard(&mut cx, viewport, None);
+            let mut fixture = FixtureStream::new(kind);
+            let start = cx.background_executor().now();
+            for second in 0..=60 {
+                let sample = fixture.sample(Stamp {
+                    at: start + Duration::from_secs(second),
+                    epoch: 1,
+                });
+                assert!(sample.is_ok(), "fixture failed at second {second}");
+                cx.update(|cx| {
+                    view.update(cx, |view, cx| view.update_snapshot(Arc::new(sample), cx))
+                });
+            }
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.find("overview-CPU").visible());
+                assert!(window.try_find("interval-settings").is_none());
+                if kind == FixtureKind::EighteenCores {
+                    assert!(window.find("core-fill-17").visible());
+                    assert!(window.find("power-flow").visible());
+                }
+            })
+            .expect("paint overview");
+            let prefix = if kind == FixtureKind::EighteenCores {
+                format!("cores18-{name}")
+            } else {
+                name.to_owned()
+            };
+            failures.extend(compare(&mut cx, handle, (&prefix, viewport)));
+        }
+    }
+    assert_matches(&failures);
+}
+
+#[test]
+fn destinations_match_offscreen_pixels() {
+    let mut failures = Vec::new();
+    for (name, mode) in THEMES {
+        for (viewport, destinations) in destinations::CASES {
+            let mut cx = headless(mode);
+            let (feed, publish) = LiveFeed::manual();
+            let (handle, view) = dashboard(&mut cx, viewport, Some(&feed));
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.report_menu(MenuSettings::new(true, MenuMetric::Memory, true), cx);
+                    view.report_consent(
+                        ConsentSettings::new(Ok(LoginStatus::Disabled), false, Some(true))
+                            .with_alert(false, true, ""),
+                        cx,
+                    );
+                });
+            });
+            destinations::publish_history(&mut cx, &view, publish);
+            for destination in destinations {
+                destination.open(&mut cx, handle);
+                let prefix = format!("{}-{name}", destination.name());
+                failures.extend(compare(&mut cx, handle, (&prefix, viewport)));
+            }
+        }
+    }
+    assert_matches(&failures);
+}
+
+#[test]
+fn mini_matches_offscreen_pixels() {
+    let mut failures = Vec::new();
+    for (name, mode) in THEMES {
+        let mut cx = headless(mode);
+        let (feed, publish) = LiveFeed::manual();
+        let handle = cx.update(|cx| {
+            let monitor = MonitorSession::bind(feed, None, cx);
+            cx.set_global(monitor);
+            let (handle, _) = MiniView::open(cx).expect("open production mini");
+            // MiniView syncs appearance when opening.
+            Theme::change(mode, None, cx);
+            handle
+        });
+        let stamp = Stamp {
+            at: std::time::Instant::now(),
+            epoch: 0,
+        };
+        publish(
+            stamp,
+            Arc::new(FixtureStream::new(FixtureKind::Cpu40).sample(stamp)),
+        );
+        cx.run_until_parked();
+        // The text-only mini would be a flat background without glyphs.
+        // Exercise both real button surfaces, one hover at a time.
+        for (lane, id) in [
+            ("cpu", "mini-cpu-leader:/Fixture/Browser.app"),
+            ("ram", "mini-ram-leader:/Fixture/Editor.app"),
+        ] {
+            cx.update_window(handle, |_, win, cx| {
+                win.hover(id, cx);
+                assert_eq!(win.find("mini-cpu").value(), Some("40%"));
+                assert_eq!(win.find("mini-ram").value(), Some("50%"));
+                assert!(win.find(id).visible());
+            })
+            .expect("paint mini leader");
+            let prefix = format!("mini-{lane}-{name}");
+            failures.extend(compare(&mut cx, handle, (&prefix, (340, 204))));
+        }
+        cx.update(|cx| assert!(cx.global_mut::<MonitorSession>().finish()));
+    }
+    assert_matches(&failures);
+}
+
+fn assert_matches(failures: &[String]) {
+    assert!(
+        failures.is_empty(),
+        "more than {PIXEL_BUDGET} pixels outside ±{CHANNEL_TOLERANCE}: {failures:?}"
+    );
+}
+
+fn compare(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    (name, (width, height)): (&str, (u16, u16)),
+) -> Option<String> {
+    let image = cx.capture_screenshot(handle).expect("read Metal texture");
+    let file = format!("{name}-{width}x{height}@2x.png");
+    let path = format!("src/dashboard/visual_regression/{file}");
+    let dimensions = (2 * u32::from(width), 2 * u32::from(height));
+    assert_eq!(image.dimensions(), dimensions, "{path}");
+    let background = image.get_pixel(0, 0);
+    assert!(
+        image
+            .pixels()
+            .filter(|pixel| *pixel != background)
+            .nth(PIXEL_BUDGET)
+            .is_some(),
+        "{path}: blank paint"
+    );
+    let bytes = fs::read(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
+    let expected = Image::from_bytes(ImageFormat::Png, bytes)
+        .to_image_data(cx.update(|cx| cx.svg_renderer()))
+        .unwrap_or_else(|err| panic!("{path}: {err}"));
+    let (w, h) = dimensions;
+    assert_eq!(expected.size(0), size(w.into(), h.into()), "{path}");
+
+    // GPUI decodes PNG into BGRA; Metal readback is RGBA.
+    let pixels = expected.as_bytes(0).expect("PNG frame").as_chunks::<4>().0;
+    let mut changed = 0;
+    let mut first = None;
+    for ((x, y, pixel), &[b, g, r, a]) in image.enumerate_pixels().zip(pixels) {
+        if pixel
+            .0
+            .iter()
+            .zip([r, g, b, a])
+            .any(|(&actual, expected)| actual.abs_diff(expected) > CHANNEL_TOLERANCE)
+        {
+            changed += 1;
+            first.get_or_insert((x, y));
+        }
+    }
+    println!("{path}: {changed} pixels differ; first: {first:?}");
+    (changed > PIXEL_BUDGET).then_some(path)
+}

@@ -20,7 +20,7 @@ jobs:
     if: github.repository == 'jinzer0/Mactivity' && github.ref == 'refs/heads/main'
     runs-on: macos-15
     environment: macos-release
-    timeout-minutes: 85
+    timeout-minutes: 140
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,6 +35,8 @@ jobs:
             ''|0*|*[!0-9]*) echo 'Expected a positive integer build number.' >&2; exit 1 ;;
           esac
           rustup target add aarch64-apple-darwin
+          rustup component add clippy
+          sh scripts/qa-release.sh
           cargo build --release --locked --target aarch64-apple-darwin
 
       - name: Download the pinned Sparkle archive
@@ -43,9 +45,34 @@ jobs:
             'https://github.com/sparkle-project/Sparkle/releases/download/2.11.0/Sparkle-2.11.0.tar.xz' \
             --output "$RUNNER_TEMP/Sparkle-2.11.0.tar.xz"
 
+      - name: Test the Sparkle bundle before using signing credentials
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          SPARKLE_ARCHIVE="$RUNNER_TEMP/Sparkle-2.11.0.tar.xz" sh packaging/macos/build-app.sh
+          MACTIVITY_EXPECT_SPARKLE=1 cargo test --locked --offline --target aarch64-apple-darwin --test bundle -- --ignored
+
+      - name: Verify release sampling at 1 s and 100 ms before signing
+        timeout-minutes: 28
+        run: |
+          bash scripts/qa-cost.sh default
+          bash scripts/qa-cost.sh soak
+
+      - name: Check Cargo version and build against the public Latest appcast
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          previous="$RUNNER_TEMP/published-appcast.xml"
+          curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --max-time 60 --max-filesize 2097152 \
+            'https://github.com/jinzer0/Mactivity/releases/latest/download/appcast.xml' \
+            --output "$previous"
+          sh packaging/macos/check-appcast.sh "$previous" "$BUILD_NUMBER" release
+
       - name: Sign, notarize and verify the ZIP and DMG
         env:
           BUILD_NUMBER: ${{ inputs.build_number }}
+          PREVIOUS_APPCAST: ${{ runner.temp }}/published-appcast.xml
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}

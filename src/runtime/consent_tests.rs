@@ -1,6 +1,7 @@
 #[path = "consent/tests.rs"]
 mod failure;
 mod fixture;
+mod regrant;
 
 use super::{
     ConsentBootstrap, MonitorSession, consent::Simulated, diagnosis::Prepared,
@@ -18,10 +19,7 @@ use crate::{
 };
 use fixture::{Samples, UTC, WAIT, click_setting, drive, exercise_authorization, exercise_erasure};
 use gpui_kit::{TestAppContext, test::TestWindowExt};
-use mactivity::{
-    mac_status::{NotificationAuthorization as Authorization, NotificationId},
-    sampling::SampleInterval,
-};
+use mactivity::mac_status::{NotificationAuthorization as Authorization, NotificationId};
 use std::{
     sync::{
         Arc,
@@ -59,13 +57,7 @@ fn diagnosis_consent_matrix(cx: &mut TestAppContext) {
         initialize(cx);
         cx.set_reduce_motion(true);
         cx.set_global(ConsentBootstrap::testing(sim.clone()));
-        let config = IntervalConfig {
-            interval: SampleInterval::default(),
-            path: Ok(path.clone()),
-            diagnosis: Some(Ok(prepared)),
-            open: crate::open_dashboard_at,
-            probe: None,
-        };
+        let config = IntervalConfig::load_opened(Ok((path.clone(), prepared)));
         assert!(start_monitor(cx, Some(config), |_| Ok(feed)));
         cx.global_mut::<MonitorSession>().resident.menu.fake = Some(FakeMenu::default());
         cx.windows()[0]
@@ -117,8 +109,8 @@ fn diagnosis_consent_matrix(cx: &mut TestAppContext) {
     let [(alert, title, body)] = sent.as_slice() else {
         panic!("expected one alert, got {sent:?}");
     };
-    assert_eq!(title, "CPU 지속 부하");
-    assert_eq!(body, "30초 동안 이어졌습니다.");
+    assert_eq!(title, "CPU 사용률 높음");
+    assert_eq!(body, "지속 시간: 30초");
     assert!(
         !summaries_path.exists(),
         "alert consent must not create a disk summary"
@@ -218,13 +210,10 @@ fn diagnosis_consent_matrix(cx: &mut TestAppContext) {
     );
     drive(cx, window, |window, cx| window.press("cmd-,", cx));
     drive(cx, window, |window, _| {
-        assert!(
-            window
-                .find("alert-status")
-                .label()
-                .unwrap()
-                .contains("권한이 꺼져")
-        );
+        let status = window.find("alert-status");
+        let label = status.label().unwrap();
+        assert!(label.contains("권한 없음"));
+        assert!(label.contains("시스템 설정 → 알림"));
     });
     assert_eq!(
         sim.prompts(),

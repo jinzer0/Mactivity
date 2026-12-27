@@ -25,7 +25,7 @@ pub(super) fn check(
     for (second, used, pressure_at, pressure, expected) in [
         (10, 14_560_000_000, 10, MemoryPressure::Normal, "낮음"),
         (11, 6_400_000_000, 11, MemoryPressure::Critical, "높음"),
-        (12, 6_400_000_000, 6, MemoryPressure::Normal, "불일치"),
+        (12, 6_400_000_000, 6, MemoryPressure::Normal, "갱신 지연"),
     ] {
         let stamp = |seconds| Stamp {
             at: at + Duration::from_secs(seconds),

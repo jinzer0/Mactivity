@@ -33,9 +33,15 @@ impl Control {
 pub struct LiveSession(pub(super) Arc<Control>);
 impl LiveSession {
     pub fn set_interval(&self, interval: SampleInterval) {
-        if let Some(worker) = &self.0.lock().worker {
+        let notification = {
+            let control = self.0.lock();
+            let Some(worker) = &control.worker else {
+                return;
+            };
             worker.set_interval(interval);
-        }
+            self.0.mailbox.reschedule()
+        };
+        drop(notification);
     }
     pub(crate) fn interval(&self) -> SampleInterval {
         self.0

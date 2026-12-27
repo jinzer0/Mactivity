@@ -10,13 +10,18 @@ use gpui_kit::component::{ActiveTheme, Colorize, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
-    metrics::{Method, Missing, Observation, Reading, Stamp, Window as ReadingWindow},
+    metrics::{Missing, Observation, Stamp},
     system::{
         NativeSample, TransferSample, TransferScope, decimal_gigabytes,
         decimal_megabytes_per_second,
     },
 };
 use std::f32::consts::TAU;
+
+mod measurement;
+pub(super) use measurement::{
+    measurement_text, megabytes, memory_capacity, observed, percent, resource_percent,
+};
 
 pub(super) const RAIL_WIDTH: Rems = Rems(10.);
 pub(super) const COLLECTION_HEIGHT: Rems = Rems(20.);
@@ -272,10 +277,7 @@ pub(super) fn logical_io<S>(m: Metrics, activity: &ActivityPresentation<S>, stam
         [("읽기", &usage.read), ("쓰기", &usage.written)].map(|(label, reading)| {
             hint(
                 m,
-                format!(
-                    "논리 {label} {}",
-                    transfer_rate(current_value(reading, stamp))
-                ),
+                format!("{label} {}", transfer_rate(current_value(reading, stamp))),
             )
         }),
     )
@@ -284,6 +286,7 @@ pub(super) fn logical_io<S>(m: Metrics, activity: &ActivityPresentation<S>, stam
 pub(super) fn transfer(
     m: Metrics,
     scope: TransferScope,
+    title: Option<String>,
     data: Option<&TransferSample>,
     sample: Option<&DashboardSample>,
 ) -> impl IntoElement {
@@ -294,7 +297,7 @@ pub(super) fn transfer(
             ["network-receive".into(), "network-send".into()],
         ),
         TransferScope::PhysicalDevice(id) => (
-            format!("물리 장치 {id}"),
+            format!("디스크 {id}"),
             ["읽기", "쓰기"],
             [
                 format!("physical-read-{id}"),
@@ -309,7 +312,7 @@ pub(super) fn transfer(
         .py_2()
         .border_b_1()
         .border_color(m.border)
-        .child(heading(name))
+        .children(title.map(heading))
         .children(labels.into_iter().zip(ids).zip(keys).enumerate().map(
             |(i, ((label, id), key))| {
                 let rate = data.map(|t| if i == 0 { &t.incoming } else { &t.outgoing });
@@ -320,17 +323,12 @@ pub(super) fn transfer(
                 let total = data.map_or(Observation::Missing(Missing::Unavailable), |t| {
                     t.cumulative[i]
                 });
-                let current_fact = fact(m, label, current.clone());
-                let current_fact = match rate {
-                    Some(reading) => current_fact
-                        .id(id)
-                        .role(Role::Label)
-                        .aria_label(reading.source.to_string())
-                        .aria_value(current)
-                        .test_support()
-                        .into_any_element(),
-                    None => current_fact.into_any_element(),
-                };
+                let current_fact = fact(m, label, current.clone())
+                    .id(id)
+                    .role(Role::Label)
+                    .aria_label(label)
+                    .aria_value(current)
+                    .test_support();
                 v_flex()
                     .id(label)
                     .gap_1()
@@ -348,10 +346,6 @@ pub(super) fn transfer(
                             TraceUnit::MegabytesPerSecond,
                         )
                     }))
-                    .children(
-                        rate.zip(sample)
-                            .map(|(reading, s)| hint(m, reading_provenance(reading, s.stamp()))),
-                    )
             },
         ))
 }
@@ -483,6 +477,7 @@ pub(super) fn ring(
 #[derive(Clone, Copy)]
 pub(super) enum TraceUnit {
     Percent,
+    DeviceCpuPercent,
     Watts,
     MegabytesPerSecond,
     MillisecondsPerSecond,
@@ -499,25 +494,24 @@ pub(super) fn trace(
         return Empty.into_any_element();
     }
     let (factor, suffix) = match unit {
-        TraceUnit::Percent => (1., "%"),
+        TraceUnit::Percent | TraceUnit::DeviceCpuPercent => (1., "%"),
         TraceUnit::Watts => (1., "W"),
         TraceUnit::MegabytesPerSecond => (1e-6, "MB/s"),
         TraceUnit::MillisecondsPerSecond => (1., "ms/s"),
     };
     let span = timeline.span().as_secs();
-    let last_window = timeline
-        .points()
-        .iter()
-        .rev()
-        .find(|p| scalar(p.value()).is_some())
-        .map(|p| p.window());
+    // A subset of cores has a different denominator from whole-device CPU.
+    let read_value = match unit {
+        TraceUnit::DeviceCpuPercent => TracePlot::measured,
+        _ => scalar,
+    };
     let points: Vec<_> = timeline
         .points()
         .iter()
         .map(|p| {
             (
                 p.x() as f32,
-                scalar(p.value()).map(|v| (v * factor) as f32),
+                read_value(p.value()).map(|v| (v * factor) as f32),
                 p.connects(),
             )
         })
@@ -536,30 +530,24 @@ pub(super) fn trace(
             .filter_map(|&(_, v, _)| v)
             .fold((0_f32, min_span), |(lo, hi), v| (lo.min(v), hi.max(v)))
     };
-    let has_samples = points.iter().any(|p| p.1.is_some());
-    let axis = if percent {
+    let observations = points.iter().filter(|p| p.1.is_some()).count();
+    let axis = if observations == 0 {
+        "측정값 없음".into()
+    } else if percent {
         "0–100%".into()
-    } else if has_samples {
+    } else {
         let digits = if matches!(unit, TraceUnit::MegabytesPerSecond) {
             2
         } else {
             1
         };
         format!("{:.digits$}–{:.digits$} {suffix}", extent.0, extent.1)
-    } else {
-        "표본 없음".into()
     };
     let range = extent.1 - extent.0;
-    let observations = points.iter().filter(|p| p.1.is_some()).count();
-    let alternative = match last_window {
-        Some(ReadingWindow::Interval(last)) => format!(
-            "최근 {span}초 추세 · {observations}개 측정점 · 범위 {axis} · 마지막 구간 {:.2}초",
-            last.elapsed().as_secs_f64(),
-        ),
-        Some(ReadingWindow::Point(_)) => {
-            format!("최근 {span}초 추세 · {observations}개 측정점 · 범위 {axis}")
-        }
-        None => format!("최근 {span}초 추세 · 측정값 없음"),
+    let alternative = if observations == 0 {
+        format!("최근 {span}초 · {axis}")
+    } else {
+        format!("최근 {span}초 · 측정 {observations}회 · {axis}")
     };
     v_flex()
         .gap_1()
@@ -594,11 +582,15 @@ pub(super) fn trace(
         )
         .into_any_element()
 }
-
 pub(super) struct TracePlot {
     metrics: Metrics,
     color: Hsla,
     bounds: Bounds<Pixels>,
+}
+
+enum TraceMark {
+    Dot(Bounds<Pixels>),
+    Segment(Point<Pixels>, Point<Pixels>),
 }
 
 impl TracePlot {
@@ -615,21 +607,75 @@ impl TracePlot {
         f64::from((f32::from(x - bounds.origin.x - TRACE_DOT / 2.) / span).clamp(0., 1.))
     }
 
+    fn position(bounds: Bounds<Pixels>, x: f32, y: f32) -> Point<Pixels> {
+        let inset = TRACE_DOT / 2.;
+        bounds.origin
+            + point(
+                inset + (bounds.size.width - TRACE_DOT) * x,
+                inset + (bounds.size.height - TRACE_DOT) * (1. - y),
+            )
+    }
+
+    fn marker_segment(bounds: Bounds<Pixels>, x: f32) -> (Point<Pixels>, Point<Pixels>) {
+        (Self::position(bounds, x, 0.), Self::position(bounds, x, 1.))
+    }
+
+    pub(super) fn hit_marker(bounds: Bounds<Pixels>, at: Point<Pixels>, x: f32) -> bool {
+        let (bottom, top) = Self::marker_segment(bounds, x);
+        let half_width = TRACE_STROKE / 2.;
+        (top.x - half_width..=top.x + half_width).contains(&at.x)
+            && (top.y..=bottom.y).contains(&at.y)
+    }
+
+    fn mark(
+        bounds: Bounds<Pixels>,
+        (x, value, connects): (f32, Option<f32>, bool),
+        previous: &mut Option<Point<Pixels>>,
+    ) -> Option<TraceMark> {
+        let Some(value) = value else {
+            *previous = None;
+            return None;
+        };
+        let at = Self::position(bounds, x, value.clamp(0., 1.));
+        let inset = TRACE_DOT / 2.;
+        Some(match previous.replace(at).filter(|_| connects) {
+            Some(last) => TraceMark::Segment(last, at),
+            None => TraceMark::Dot(Bounds::new(
+                at - point(inset, inset),
+                size(TRACE_DOT, TRACE_DOT),
+            )),
+        })
+    }
+
+    pub(super) fn hit_observation<K>(
+        bounds: Bounds<Pixels>,
+        at: Point<Pixels>,
+        points: impl IntoIterator<Item = (K, (f32, Option<f32>, bool))>,
+    ) -> Option<K> {
+        let mut previous = None;
+        points
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let center = match Self::mark(bounds, value, &mut previous)? {
+                    TraceMark::Dot(dot) => dot.contains(&at).then(|| dot.center()),
+                    // A vertex has no separate hit area; the rest of the line
+                    // remains a time cursor, even when points are subpixel-close.
+                    TraceMark::Segment(_, end) => (at == end).then_some(end),
+                }?;
+                let delta = center - at;
+                Some((key, f32::from(delta.x).powi(2) + f32::from(delta.y).powi(2)))
+            })
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(key, _)| key)
+    }
+
     pub(super) fn paint(
         &self,
         points: impl IntoIterator<Item = (f32, Option<f32>, bool)>,
         cursor: Option<f32>,
         window: &mut Window,
     ) {
-        let bounds = self.bounds;
-        let inset = TRACE_DOT / 2.;
-        let at = |x: f32, y: f32| {
-            bounds.origin
-                + point(
-                    inset + (bounds.size.width - TRACE_DOT) * x,
-                    inset + (bounds.size.height - TRACE_DOT) * (1. - y),
-                )
-        };
+        let at = |x, y| Self::position(self.bounds, x, y);
         let mut grid = PathBuilder::stroke(px(1.));
         for h in [0., 0.5, 1.] {
             grid.move_to(at(0., h));
@@ -641,74 +687,28 @@ impl TracePlot {
         let mut path = PathBuilder::stroke(TRACE_STROKE);
         let mut previous = None;
         let mut has_segment = false;
-        for (x, value, connects) in points {
-            let Some(value) = value else {
-                previous = None;
-                continue;
-            };
-            let p = at(x, value.clamp(0., 1.));
-            if let Some(last) = previous.filter(|_| connects) {
-                path.move_to(last);
-                path.line_to(p);
-                has_segment = true;
-            } else {
-                window.paint_quad(fill(
-                    Bounds::new(p - point(inset, inset), size(TRACE_DOT, TRACE_DOT)),
-                    self.color,
-                ));
+        for value in points {
+            match Self::mark(self.bounds, value, &mut previous) {
+                Some(TraceMark::Dot(dot)) => window.paint_quad(fill(dot, self.color)),
+                Some(TraceMark::Segment(from, to)) => {
+                    path.move_to(from);
+                    path.line_to(to);
+                    has_segment = true;
+                }
+                None => {}
             }
-            previous = Some(p);
         }
         if has_segment && let Ok(path) = path.build() {
             window.paint_path(path, self.color);
         }
         if let Some(x) = cursor {
             let mut marker = PathBuilder::stroke(TRACE_STROKE);
-            marker.move_to(at(x, 0.));
-            marker.line_to(at(x, 1.));
+            let (bottom, top) = Self::marker_segment(self.bounds, x);
+            marker.move_to(bottom);
+            marker.line_to(top);
             if let Ok(marker) = marker.build() {
                 window.paint_path(marker, self.metrics.focus);
             }
         }
     }
-}
-
-pub(super) fn window_text(window: ReadingWindow, published: Stamp) -> String {
-    let relative = |stamp: Stamp| {
-        if stamp.epoch == published.epoch {
-            published.at.checked_duration_since(stamp.at).map_or_else(
-                || "시각 불일치".into(),
-                |age| {
-                    if age.is_zero() {
-                        "발행 시점".into()
-                    } else {
-                        format!("−{:.3}초", age.as_secs_f64())
-                    }
-                },
-            )
-        } else {
-            format!("이전 측정 세대 {}", stamp.epoch)
-        }
-    };
-    match window {
-        ReadingWindow::Point(stamp) => relative(stamp),
-        ReadingWindow::Interval(interval) => format!(
-            "{} → {} ({:.3}초)",
-            relative(interval.start()),
-            relative(interval.end()),
-            interval.elapsed().as_secs_f64()
-        ),
-    }
-}
-
-pub(super) fn reading_provenance<T, S>(reading: &Reading<T, S>, published: Stamp) -> String {
-    let method = match reading.method {
-        Method::Observed => "관측",
-        Method::Derived => "계산",
-    };
-    format!(
-        "{method} · {} · {}",
-        reading.source,
-        window_text(reading.window, published)
-    )
 }

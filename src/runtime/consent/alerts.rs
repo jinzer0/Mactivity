@@ -12,17 +12,26 @@ use gpui_kit::{App, BorrowAppContext};
 use mactivity::mac_status::{
     NotificationAuthorization as Authorization, NotificationId, NotificationRequest, PlatformError,
 };
-use std::{collections::hash_map::RandomState, hash::BuildHasher, rc::Rc, time::Instant};
+use std::{
+    collections::hash_map::RandomState,
+    hash::BuildHasher,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+const PERMISSION_RECHECK: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy)]
 pub(super) enum AuthorizationCheck {
     Refresh,
+    Recover,
     Enable,
     Prompt,
 }
 
 struct PendingCheck {
     token: Rc<()>,
+    check: AuthorizationCheck,
     _request: Option<NotificationRequest>,
 }
 
@@ -42,6 +51,7 @@ enum SendState {
 #[derive(Default)]
 pub(super) struct AlertDelivery {
     pending: Option<PendingCheck>,
+    last_check: Option<Instant>,
     authorization: Option<Result<Authorization, PlatformError>>,
     queued: Vec<Alert>,
     sent: Vec<SentAlert>,
@@ -77,32 +87,32 @@ impl AlertDelivery {
         failed: bool,
     ) -> &'static str {
         if failed {
-            return "알림 설정을 저장하지 못했습니다. 다시 시도하세요.";
+            return "저장 실패 · 다시 시도";
         }
         if let Some(error) = platform.alert_error() {
             return match error {
-                PlatformError::NotAppBundle => {
-                    "설치된 Mactivity 앱에서만 알림을 사용할 수 있습니다."
-                }
-                _ => "이 실행에서 알림을 사용할 수 없습니다. 앱을 다시 열어 확인하세요.",
+                PlatformError::NotAppBundle => "설치한 앱에서 사용 가능",
+                _ => "알림 사용 불가 · 앱 다시 열기",
             };
         }
-        if self.pending.is_some() {
-            return "macOS 알림 권한을 확인하고 있습니다.";
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !matches!(pending.check, AuthorizationCheck::Recover))
+        {
+            return "알림 권한 확인 중";
         }
         match (self.authorization, enabled) {
             (Some(Ok(Authorization::Denied)) | Some(Err(PlatformError::Denied)), _) => {
-                "macOS 알림 권한이 꺼져 있습니다. 시스템 설정 → 알림에서 Mactivity를 허용하세요."
+                "권한 없음 · 시스템 설정 → 알림에서 허용"
             }
-            (Some(Err(_)), _) => "macOS 알림 권한을 읽지 못했습니다. 설정을 다시 열어 확인하세요.",
-            (_, true) if self.send_failed => {
-                "알림을 보내지 못했습니다. macOS 알림 설정을 확인하세요."
+            (Some(Err(_)), _) => "권한 확인 실패 · 설정 다시 열기",
+            (_, true) if self.send_failed => "알림을 보내지 못했습니다.",
+            (Some(Ok(Authorization::Authorized | Authorization::Provisional)), true) => "",
+            (None | Some(Ok(Authorization::NotDetermined)), true) => {
+                "권한 요청: 알림을 껐다 다시 켜기"
             }
-            (Some(Ok(Authorization::Authorized | Authorization::Provisional)), true) => {
-                "켜짐 · macOS 알림 권한 있음"
-            }
-            (None | Some(Ok(Authorization::NotDetermined)), true) => "켜짐 · macOS 알림 권한 필요",
-            (_, false) => "알림 꺼짐",
+            (_, false) => "",
         }
     }
 
@@ -135,7 +145,8 @@ impl MonitorSession {
         let now = cx.background_executor().now();
         let monitor = cx.global_mut::<Self>();
         let session = monitor.binding.session();
-        let delivery = &mut monitor.consent.alert;
+        let consent = &mut monitor.consent;
+        let delivery = &mut consent.alert;
         delivery.prune(session, now);
         delivery
             .queued
@@ -143,40 +154,61 @@ impl MonitorSession {
         delivery.queued.extend(session.take_alerts(now));
         if !delivery.queued.is_empty() {
             Self::request_authorization(AuthorizationCheck::Refresh, cx);
+        } else if consent.notify
+            && monitor.latest.is_some()
+            && delivery.pending.is_none()
+            && !matches!(
+                delivery.authorization,
+                Some(Ok(Authorization::Authorized | Authorization::Provisional))
+            )
+            && delivery
+                .last_check
+                .is_none_or(|at| now.saturating_duration_since(at) >= PERMISSION_RECHECK)
+            && consent.platform.alert_error().is_none()
+        {
+            // A denied event never enters the mailbox. Re-arm on live updates
+            // instead of holding an event across a possible permission change.
+            Self::request_authorization(AuthorizationCheck::Recover, cx);
         }
     }
 
     pub(super) fn request_authorization(check: AuthorizationCheck, cx: &mut App) {
-        cx.update_global::<Self, _>(|monitor, cx| {
+        let now = cx.background_executor().now();
+        let report = cx.update_global::<Self, _>(|monitor, cx| {
             let consent = &mut monitor.consent;
             if consent.alert.pending.is_some() || consent.platform.alert_error().is_some() {
-                return;
+                return false;
             }
+            consent.alert.last_check = Some(now);
             let token = Rc::new(());
             let identity = Rc::clone(&token);
             let prompt = matches!(check, AuthorizationCheck::Prompt);
             match consent.platform.authorize(prompt, cx, move |result, cx| {
-                Self::authorization_reply(&identity, check, result, cx);
+                Self::authorization_reply(&identity, result, cx);
             }) {
                 Ok(request) => {
                     consent.alert.pending = Some(PendingCheck {
                         token,
+                        check,
                         _request: request,
                     });
+                    !matches!(check, AuthorizationCheck::Recover)
                 }
                 Err(error) => {
                     consent.alert.authorization = Some(Err(error));
                     consent.alert.discard_pending();
                     monitor.binding.session().set_alert_permission(false);
+                    true
                 }
             }
         });
-        Self::report_consent(cx);
+        if report {
+            Self::report_consent(cx);
+        }
     }
 
     fn authorization_reply(
         token: &Rc<()>,
-        check: AuthorizationCheck,
         result: Result<Authorization, PlatformError>,
         cx: &mut App,
     ) {
@@ -185,15 +217,17 @@ impl MonitorSession {
         }
         let monitor = cx.global_mut::<Self>();
         let consent = &mut monitor.consent;
-        if !consent
+        let Some(pending) = consent
             .alert
             .pending
             .as_ref()
-            .is_some_and(|pending| Rc::ptr_eq(&pending.token, token))
-        {
+            .filter(|pending| Rc::ptr_eq(&pending.token, token))
+        else {
             return;
-        }
+        };
+        let check = pending.check;
         consent.alert.pending = None;
+        let changed = consent.alert.authorization != Some(result);
         consent.alert.authorization = Some(result);
         if matches!(check, AuthorizationCheck::Enable)
             && result == Ok(Authorization::NotDetermined)
@@ -215,6 +249,8 @@ impl MonitorSession {
         } else {
             Self::dispatch_alerts(cx);
         }
-        Self::report_consent(cx);
+        if changed || !matches!(check, AuthorizationCheck::Recover) {
+            Self::report_consent(cx);
+        }
     }
 }

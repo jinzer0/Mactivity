@@ -52,14 +52,14 @@ pub struct HistoricalRanking<T> {
     pub missing: Vec<(Missing, usize)>,
 }
 
-impl<T> HistoricalRanking<T> {
+impl<T: Copy> HistoricalRanking<T> {
     fn capture(
-        ranking: AppRanking<T>,
+        ranking: &AppRanking<T>,
         unit: Unit,
         window: impl Fn(&Owner) -> Option<Window>,
     ) -> Self {
         let mut partial = Vec::new();
-        for bound in ranking.partial {
+        for bound in ranking.partial.iter() {
             match partial
                 .iter_mut()
                 .find(|(reason, _)| *reason == bound.reason)
@@ -70,11 +70,11 @@ impl<T> HistoricalRanking<T> {
         }
         let leaders = ranking
             .leaders
-            .into_iter()
+            .iter()
             .filter_map(|entry| {
                 Some(HistoricalLeader {
                     window: window(&entry.app.owner)?,
-                    app: entry.app,
+                    app: Arc::clone(&entry.app),
                     value: entry.value,
                 })
             })
@@ -86,7 +86,7 @@ impl<T> HistoricalRanking<T> {
             system: ranking.system,
             unassigned: ranking.unassigned,
             partial,
-            missing: ranking.missing,
+            missing: ranking.missing.clone(),
         }
     }
 }
@@ -97,8 +97,8 @@ pub struct HistoricalSample {
     key: SampleKey,
     stamp: Stamp,
     wall_time: SystemTime,
-    cpu: TrendDatum,
-    ram: TrendDatum,
+    pub(super) cpu: TrendDatum,
+    pub(super) ram: TrendDatum,
     pressure: PressureReading,
     used_bytes: Observation<u64>,
     physical_bytes: Observation<u64>,
@@ -160,10 +160,10 @@ impl HistoricalSample {
             pressure: sample.pressure_reading(),
             used_bytes,
             physical_bytes,
-            cpu_ranking: HistoricalRanking::capture(sample.cpu_ranking(), Unit::Percent, |owner| {
+            cpu_ranking: HistoricalRanking::capture(&sample.rankings.cpu, Unit::Percent, |owner| {
                 Some(sample.app(owner)?.activity.usage.cpu.window)
             }),
-            ram_ranking: HistoricalRanking::capture(sample.ram_ranking(), Unit::Bytes, |owner| {
+            ram_ranking: HistoricalRanking::capture(&sample.rankings.ram, Unit::Bytes, |owner| {
                 Some(sample.app(owner)?.activity.usage.footprint.window)
             }),
             skipped: sample.skipped,
@@ -220,17 +220,6 @@ impl HistoricalSample {
 
     pub const fn skipped(&self) -> [usize; 3] {
         self.skipped
-    }
-}
-
-impl TrendFrame {
-    fn datum(&self, key: &TrendKey) -> Option<&TrendDatum> {
-        match key {
-            TrendKey::Resource(Resource::Cpu) => Some(&self.sample.cpu),
-            TrendKey::Resource(Resource::Ram) => Some(&self.sample.ram),
-            TrendKey::Power(PowerPoint::BatteryFlow) => self.battery.as_ref(),
-            _ => self.values.iter().find(|d| &d.key == key),
-        }
     }
 }
 

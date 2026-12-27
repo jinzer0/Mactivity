@@ -1,15 +1,14 @@
 use super::{
     DashboardView, resource_tab, tab_name,
-    visual::{Metrics, hint, missing, number, with_reason},
+    visual::{Metrics, hint, megabytes, missing, number, observed, percent},
 };
-use crate::dashboard_model::{AppRanking, DashboardSample, LeaderStatus, Resource, missing_text};
+use crate::dashboard_model::{AppRanking, DashboardSample, LeaderStatus, Resource};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable,
     button::{Button, ButtonVariants},
     h_flex, v_flex,
 };
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
     apps::Owner,
@@ -34,16 +33,18 @@ impl DashboardView {
             .child(
                 LeaderLane {
                     resource: Resource::Cpu,
-                    ranking: sample.map(DashboardSample::cpu_ranking),
-                    render_value: |value| compact_value(value, "%"),
+                    sample,
+                    rank: DashboardSample::cpu_ranking,
+                    render_value: percent,
                 }
                 .render(expanded, m, cx),
             )
             .child(
                 LeaderLane {
                     resource: Resource::Ram,
-                    ranking: sample.map(DashboardSample::ram_ranking),
-                    render_value: |bytes| compact_value(bytes as f64 / 1_000_000., " MB"),
+                    sample,
+                    rank: DashboardSample::ram_ranking,
+                    render_value: megabytes,
                 }
                 .render(expanded, m, cx),
             )
@@ -55,7 +56,7 @@ impl DashboardView {
                     .label(if expanded {
                         "상위 앱 접기"
                     } else {
-                        "상위 3개 보기"
+                        "상위 앱 펼치기"
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.leaders_expanded = !this.leaders_expanded;
@@ -65,35 +66,46 @@ impl DashboardView {
     }
 }
 
-struct LeaderLane<T> {
+struct LeaderLane<'a, T> {
     resource: Resource,
-    ranking: Option<AppRanking<T>>,
+    sample: Option<&'a DashboardSample>,
+    rank: fn(&DashboardSample) -> AppRanking<T>,
     render_value: fn(T) -> String,
 }
 
-impl<T: Copy> LeaderLane<T> {
+// Ranked entries are complete individually, not necessarily comparable to every app.
+pub(super) fn ranking_notice<T>(
+    sample: &DashboardSample,
+    ranking: &AppRanking<T>,
+) -> Option<&'static str> {
+    (!ranking.partial.is_empty() || !ranking.missing.is_empty() || sample.skipped() != [0; 3])
+        .then_some("일부 측정")
+}
+
+impl<T: Copy + Default + PartialEq> LeaderLane<'_, T> {
     fn render(self, expanded: bool, m: Metrics, cx: &mut Context<DashboardView>) -> Div {
         let resource = self.resource;
         let name = tab_name(resource_tab(resource));
         let mut lane = v_flex().flex_1().min_w_0().gap_1();
-        let status = self
-            .ranking
+        let ranking = self.sample.map(self.rank);
+        let status = ranking
             .as_ref()
             .map_or(LeaderStatus::Missing(Missing::Pending), |ranking| {
                 ranking.status
             });
         let reason = match status {
             LeaderStatus::NoActivity => Some("활동 없음".into()),
-            LeaderStatus::Partial => Some("일부만 측정됨".into()),
+            LeaderStatus::Partial => Some("일부 측정".into()),
             LeaderStatus::Missing(reason) => Some(missing(reason)),
             LeaderStatus::Ranked => None,
         };
         if let Some(reason) = reason {
             lane = lane.child(hint(m, format!("{name} · {reason}")).px_2().py_1());
         }
-        let Some(ranking) = self.ranking else {
+        let (Some(sample), Some(ranking)) = (self.sample, ranking) else {
             return lane;
         };
+        let notice = ranking_notice(sample, &ranking);
         for (index, entry) in ranking
             .leaders
             .iter()
@@ -106,7 +118,10 @@ impl<T: Copy> LeaderLane<T> {
             let owner = entry.app.owner.clone();
             let app = entry.app.name.clone();
             let value = (self.render_value)(entry.value);
-            let rank = format!("{name} {}위", index + 1);
+            let rank = match notice {
+                Some(text) => format!("{name} {text}"),
+                None => format!("{name} {}위", index + 1),
+            };
             let label = format!("{rank} · {app} · {value} · 앱 상세 열기");
             lane = lane.child(
                 Button::new(format!("leader-{name}:{}", path.display()))
@@ -138,68 +153,59 @@ impl<T: Copy> LeaderLane<T> {
         if !expanded {
             return lane;
         }
-        lane.child(
-            v_flex()
-                .gap_1()
-                .px_2()
-                .pt_1()
-                .border_t_1()
-                .border_color(m.border)
-                .children(
-                    [
-                        ("system", "시스템", ranking.system),
-                        ("unassigned", "미귀속", ranking.unassigned),
-                    ]
-                    .map(|(id, label, value)| {
-                        let text = format!("{label} · {}", observed(value, self.render_value));
-                        note(m, format!("leader-{id}-{name}"), text)
-                    }),
-                )
-                .children(ranking.partial.iter().take(3).filter_map(|entry| {
-                    let Owner::App(path) = &entry.app.owner else {
-                        return None;
-                    };
-                    Some(note(
-                        m,
-                        format!("leader-partial-{name}:{}", path.display()),
-                        format!(
-                            "{} · {} 이상 · 일부 측정: {}",
-                            entry.app.name,
-                            (self.render_value)(entry.subtotal),
-                            missing_text(entry.reason),
-                        ),
-                    ))
-                }))
-                .when(ranking.partial.len() > 3, |d| {
-                    d.child(hint(
-                        m,
-                        format!("그 외 일부 측정 앱 {}개", ranking.partial.len() - 3),
-                    ))
-                })
-                .children(ranking.missing.into_iter().map(|(reason, count)| {
-                    hint(m, format!("{count}개 앱 제외 · {}", missing_text(reason)))
-                })),
-        )
+        let synthetic = [
+            ("system", Owner::System, ranking.system),
+            ("unassigned", Owner::Unassigned, ranking.unassigned),
+        ]
+        .into_iter()
+        .filter_map(|(id, owner, value)| {
+            let app = sample.app(&owner)?;
+            if matches!(value, Observation::Measured(value) if value == T::default()) {
+                return None;
+            }
+            let text = format!("{} · {}", app.name(), observed(value, self.render_value));
+            Some(note(m, format!("leader-{id}-{name}"), text))
+        });
+        let partial = ranking.partial.iter().take(3).filter_map(|entry| {
+            let Owner::App(path) = &entry.app.owner else {
+                return None;
+            };
+            let value = observed(
+                Observation::Partial {
+                    subtotal: entry.subtotal,
+                    reason: entry.reason,
+                },
+                self.render_value,
+            );
+            Some(note(
+                m,
+                format!("leader-partial-{name}:{}", path.display()),
+                format!("{} · {value}", entry.app.name),
+            ))
+        });
+        let missing_apps = ranking
+            .missing
+            .into_iter()
+            .filter(|&(reason, _)| status != LeaderStatus::Missing(reason))
+            .map(|(reason, _)| hint(m, format!("앱 · {}", missing(reason))));
+        let mut notes = synthetic
+            .chain(partial)
+            .map(IntoElement::into_any_element)
+            .chain(missing_apps.map(IntoElement::into_any_element));
+        if let Some(first) = notes.next() {
+            lane = lane.child(
+                v_flex()
+                    .gap_1()
+                    .px_2()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(m.border)
+                    .child(first)
+                    .children(notes),
+            );
+        }
+        lane
     }
-}
-
-fn compact_value(value: f64, unit: &str) -> String {
-    if value > 0. && value < 0.05 {
-        format!("<0.1{unit}")
-    } else if value.round() == (value * 10.).round() / 10. {
-        format!("{value:.0}{unit}")
-    } else {
-        format!("{value:.1}{unit}")
-    }
-}
-
-fn observed<T: Copy>(value: Observation<T>, render: fn(T) -> String) -> String {
-    let text = match value {
-        Observation::Measured(value) => render(value),
-        Observation::Partial { subtotal, .. } => format!("{} 이상", render(subtotal)),
-        Observation::Missing(reason) => return missing(reason),
-    };
-    with_reason(value, text)
 }
 
 fn note(m: Metrics, id: String, text: String) -> impl IntoElement {

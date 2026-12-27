@@ -1,6 +1,9 @@
-use super::visual::{Metrics, hint, number};
+use super::{
+    leaders::ranking_notice,
+    visual::{Metrics, hint, megabytes, missing, number, percent},
+};
 use crate::{
-    dashboard_model::{DashboardSample, LeaderStatus, RankedApp, Resource, missing_text},
+    dashboard_model::{AppRanking, DashboardSample, LeaderStatus, Resource, missing_text},
     preferences::diagnosis::MenuMetric,
     runtime::MonitorSession,
 };
@@ -58,7 +61,9 @@ impl MiniView {
 
 impl Render for MiniView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sample = cx.global::<MonitorSession>().latest().cloned();
+        let monitor = cx.global::<MonitorSession>();
+        let status = monitor.collection_status();
+        let sample = monitor.latest().cloned();
         let sample = sample.as_deref().and_then(|sample| sample.as_ref().ok());
         let m = Metrics::new(window, cx);
         let theme = cx.theme();
@@ -73,37 +78,35 @@ impl Render for MiniView {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("현재 사용량"),
+                    .child(status.unwrap_or(if sample.is_some() {
+                        "현재 사용량"
+                    } else {
+                        "측정 중"
+                    })),
             )
             .child(lane(
                 sample,
                 MenuMetric::Cpu,
                 m,
-                sample.map(|sample| {
-                    let rank = sample.cpu_ranking();
-                    (rank.leaders.into_iter().next(), rank.status)
-                }),
-                |entry| format!("{:.1}%", entry.value),
+                DashboardSample::cpu_ranking,
+                percent,
             ))
             .child(lane(
                 sample,
                 MenuMetric::Memory,
                 m,
-                sample.map(|sample| {
-                    let rank = sample.ram_ranking();
-                    (rank.leaders.into_iter().next(), rank.status)
-                }),
-                |entry| format!("{} MB", entry.value / 1_000_000),
+                DashboardSample::ram_ranking,
+                megabytes,
             ))
     }
 }
 
-fn lane<T>(
+fn lane<T: Copy>(
     sample: Option<&DashboardSample>,
     metric: MenuMetric,
     m: Metrics,
-    ranking: Option<(Option<RankedApp<T>>, LeaderStatus)>,
-    value: impl FnOnce(&RankedApp<T>) -> String,
+    rank: fn(&DashboardSample) -> AppRanking<T>,
+    value: fn(T) -> String,
 ) -> Div {
     let (resource, id) = match metric {
         MenuMetric::Cpu => (Resource::Cpu, "mini-cpu"),
@@ -113,30 +116,55 @@ fn lane<T>(
     let label = metric_name(metric);
     let (total, reason) = metric_value(sample, metric);
     let row = v_flex().gap_1().min_w_0().child(
-        h_flex().justify_between().child(hint(m, label)).child(
-            number(total.clone())
-                .id(id)
-                .role(Role::Label)
-                .aria_label(label)
-                .aria_value(total)
-                .test_support(),
-        ),
+        h_flex()
+            .justify_between()
+            .gap_2()
+            .child(hint(m, label))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        number(total.clone())
+                            .id(id)
+                            .role(Role::Label)
+                            .aria_label(label)
+                            .aria_value(total.clone())
+                            .test_support(),
+                    )
+                    .children(reason.filter(|_| sample.is_some()).map(|reason| {
+                        hint(
+                            m,
+                            if total == "—" {
+                                format!("· {reason}")
+                            } else {
+                                format!("· 일부 측정: {reason}")
+                            },
+                        )
+                    })),
+            ),
     );
-    let (leader, status) = ranking.unwrap_or((None, LeaderStatus::Missing(Missing::Pending)));
-    let Some(leader) = leader else {
-        let explanation = match status {
-            LeaderStatus::Ranked | LeaderStatus::NoActivity => "앱 활동 없음",
-            LeaderStatus::Partial => "일부 앱만 측정됨",
-            LeaderStatus::Missing(reason) => missing_text(reason),
-        };
-        return row.child(hint(m, reason.unwrap_or(explanation)));
+    let Some(sample) = sample else {
+        return row;
     };
-    let measured = value(&leader);
+    let ranking = rank(sample);
+    let Some(leader) = ranking.leaders.first() else {
+        let status = match ranking.status {
+            LeaderStatus::Ranked => return row,
+            LeaderStatus::NoActivity => "앱 활동 없음".into(),
+            LeaderStatus::Partial => "앱 · 일부 측정".into(),
+            LeaderStatus::Missing(cause) if reason == Some(missing_text(cause)) => return row,
+            LeaderStatus::Missing(cause) => format!("앱 · {}", missing(cause)),
+        };
+        return row.child(hint(m, status));
+    };
+    let measured = value(leader.value);
     let Owner::App(path) = &leader.app.owner else {
         return row;
     };
+    let notice = ranking_notice(sample, &ranking);
+    let position = notice.unwrap_or("1위");
     let tooltip = format!(
-        "{label} 1위 · {} · {measured} · 앱 상세 열기",
+        "{label} {position} · {} · {measured} · 앱 상세 열기",
         leader.app.name
     );
     let owner = leader.app.owner.clone();
@@ -151,6 +179,7 @@ fn lane<T>(
                 h_flex()
                     .w_full()
                     .gap_2()
+                    .children(notice.map(|text| hint(m, text).flex_shrink_0()))
                     .child(
                         div()
                             .flex_1()
@@ -171,7 +200,7 @@ pub(crate) const fn metric_name(metric: MenuMetric) -> &'static str {
     match metric {
         MenuMetric::Cpu => "CPU",
         MenuMetric::Memory => "RAM",
-        MenuMetric::Power => "Mac 소비전력",
+        MenuMetric::Power => super::overview::flow_name(PowerPoint::WholeMacConsumption),
     }
 }
 

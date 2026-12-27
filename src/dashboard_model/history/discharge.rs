@@ -33,7 +33,7 @@ pub(super) fn average<'a>(
     for left in earlier {
         let reading = left.battery.as_ref()?;
         let watts = discharge(reading)?;
-        if !right.connects(left, (reading, next)) {
+        if !right.connects(left, (reading.view(), next.view())) {
             return None;
         }
         let elapsed = window_end(next.window)

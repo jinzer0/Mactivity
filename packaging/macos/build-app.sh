@@ -5,10 +5,7 @@ cd "$(dirname "$0")/../.."
 release="${CARGO_TARGET_DIR:-target}/aarch64-apple-darwin/release"
 output="$release/Mactivity.app"
 assets=packaging/macos
-version=$(awk -F '"' '
-    /^\[/ { package = ($0 == "[package]") }
-    package && /^version[[:space:]]*=/ { print $2; exit }
-' Cargo.toml)
+version=$(sh "$assets/cargo-version.sh")
 build=${BUILD_NUMBER:-${GITHUB_RUN_NUMBER:-1}}
 identity=${MACTIVITY_CODESIGN_IDENTITY:--}
 case "$build" in

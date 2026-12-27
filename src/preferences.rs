@@ -5,9 +5,10 @@ use mactivity::sampling::SampleInterval;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
+        Arc,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
@@ -23,17 +24,44 @@ pub(crate) fn default_path() -> io::Result<PathBuf> {
     Ok(PathBuf::from(home).join("Library/Application Support/Mactivity/interval-ms"))
 }
 
-/// Read before starting the sampler, off the UI executor. Missing, unreadable,
-/// malformed and unsupported values all use the policy owner's default.
-pub(crate) fn load(path: &Path) -> SampleInterval {
-    match fs::read_to_string(path) {
-        Ok(text) => text
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .and_then(SampleInterval::from_millis)
-            .unwrap_or_default(),
-        Err(_) => SampleInterval::default(),
+/// Keep the diagnosis directory locked until the interval writer has drained.
+#[derive(Debug)]
+pub(crate) struct LockedIntervalPath {
+    path: PathBuf,
+    directory: Arc<fs::File>,
+}
+
+impl LockedIntervalPath {
+    pub(crate) const fn new(path: PathBuf, directory: Arc<fs::File>) -> Self {
+        Self { path, directory }
+    }
+
+    /// Read before starting the sampler, off the UI executor. Missing, unreadable,
+    /// malformed and unsupported values all use the policy owner's default.
+    pub(crate) fn load(&self) -> SampleInterval {
+        match self.resolve().and_then(fs::read_to_string) {
+            Ok(text) => text
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(SampleInterval::from_millis)
+                .unwrap_or_default(),
+            Err(_) => SampleInterval::default(),
+        }
+    }
+
+    fn resolve(&self) -> io::Result<PathBuf> {
+        let locked = self.directory.metadata()?;
+        let parent = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let current = fs::metadata(parent)?;
+        if (current.dev(), current.ino()) != (locked.dev(), locked.ino()) {
+            return Err(io::Error::other("interval directory replaced"));
+        }
+        // Anchor I/O to the same macOS directory as diagnosis so a rename
+        // after the identity check still cannot redirect it to the new owner.
+        let root = PathBuf::from(format!("/.vol/{}/{}", locked.dev(), locked.ino()));
+        let name = self.path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(root.join(name))
     }
 }
 
@@ -44,11 +72,15 @@ pub(crate) struct WriteProbe {
     pub write_attempts: Sender<u64>,
 }
 
-/// One owner serializes all writes. Callbacks run on its background thread;
-/// forward them to the UI executor, retaining the accompanying choice so an
-/// obsolete failure cannot overwrite the status of a newer selection.
+struct SaveRequest {
+    interval: SampleInterval,
+    failed: Sender<bool>,
+}
+
+/// One owner serializes writes. Coalescing replaces the reply channel along
+/// with the choice, even if the same interval is selected again later.
 pub(crate) struct IntervalPreferences {
-    requests: Option<Sender<SampleInterval>>,
+    requests: Option<Sender<SaveRequest>>,
     completed: Receiver<io::Result<()>>,
     worker: Option<JoinHandle<()>>,
     selected: Option<SampleInterval>,
@@ -56,33 +88,10 @@ pub(crate) struct IntervalPreferences {
 
 impl IntervalPreferences {
     pub(crate) fn start(
-        path: &Path,
-        notify: impl Fn(SampleInterval, io::Result<()>) + Send + 'static,
-    ) -> io::Result<Self> {
-        Self::start_inner(
-            path,
-            notify,
-            #[cfg(all(test, debug_assertions))]
-            None,
-        )
-    }
-
-    #[cfg(all(test, debug_assertions))]
-    pub(crate) fn start_with_probe(
-        path: &Path,
-        notify: impl Fn(SampleInterval, io::Result<()>) + Send + 'static,
-        probe: WriteProbe,
-    ) -> io::Result<Self> {
-        Self::start_inner(path, notify, Some(probe))
-    }
-
-    fn start_inner(
-        path: &Path,
-        notify: impl Fn(SampleInterval, io::Result<()>) + Send + 'static,
+        path: LockedIntervalPath,
         #[cfg(all(test, debug_assertions))] probe: Option<WriteProbe>,
     ) -> io::Result<Self> {
-        let path = path.to_path_buf();
-        let (requests, pending) = mpsc::channel::<SampleInterval>();
+        let (requests, pending) = mpsc::channel::<SaveRequest>();
         let (finished, completed) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("mactivity-preferences".into())
@@ -97,7 +106,7 @@ impl IntervalPreferences {
                         break 'write Err(io::Error::other(error));
                     }
                     let mut latest_result = Ok(());
-                    while let Ok(mut interval) = pending.recv() {
+                    while let Ok(mut request) = pending.recv() {
                         // A burst gets 25ms of quiet before saving, capped at
                         // 100ms so continuous input cannot defer persistence.
                         // Disconnect wakes recv_timeout immediately and drains
@@ -106,27 +115,26 @@ impl IntervalPreferences {
                         loop {
                             let remaining = deadline.saturating_duration_since(Instant::now());
                             if remaining.is_zero() {
-                                interval = pending.try_iter().last().unwrap_or(interval);
+                                request = pending.try_iter().last().unwrap_or(request);
                                 break;
                             }
                             match pending.recv_timeout(remaining.min(Duration::from_millis(25))) {
-                                Ok(next) => interval = next,
+                                Ok(next) => request = next,
                                 Err(mpsc::RecvTimeoutError::Timeout)
                                 | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
                         }
+                        let SaveRequest { interval, failed } = request;
                         #[cfg(all(test, debug_assertions))]
                         if let Some(probe) = &probe
                             && let Err(error) = probe.write_attempts.send(interval.as_millis())
                         {
                             break 'write Err(io::Error::other(error));
                         }
-                        let result = replace(&path, interval);
-                        latest_result = match &result {
-                            Ok(()) => Ok(()),
-                            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-                        };
-                        notify(interval, result);
+                        latest_result = replace(&path, interval);
+                        if failed.send(latest_result.is_err()).is_err() {
+                            // The listener was superseded. Shutdown still gets the result.
+                        }
                     }
                     break 'write latest_result;
                 };
@@ -143,17 +151,23 @@ impl IntervalPreferences {
 
     /// Enqueue without disk I/O or waiting for a write; identical choices are
     /// no-ops. The caller applies the live interval independently of save errors.
-    pub(crate) fn set_interval(&mut self, interval: SampleInterval) -> io::Result<()> {
+    pub(crate) fn set_interval(
+        &mut self,
+        interval: SampleInterval,
+    ) -> io::Result<Option<Receiver<bool>>> {
         if self.selected == Some(interval) {
-            return Ok(());
+            return Ok(None);
         }
         let requests = self
             .requests
             .as_ref()
             .ok_or_else(|| io::Error::other("preference writer is closed"))?;
-        requests.send(interval).map_err(io::Error::other)?;
+        let (failed, result) = mpsc::channel();
+        requests
+            .send(SaveRequest { interval, failed })
+            .map_err(io::Error::other)?;
         self.selected = Some(interval);
-        Ok(())
+        Ok(Some(result))
     }
 
     /// Close submissions, drain the latest choice and wait at most `timeout`.
@@ -186,12 +200,13 @@ impl Drop for IntervalPreferences {
     }
 }
 
-fn replace(path: &Path, interval: SampleInterval) -> io::Result<()> {
+fn replace(path: &LockedIntervalPath, interval: SampleInterval) -> io::Result<()> {
+    let path = path.resolve()?;
     static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
     let staging = format!(".interval-ms-{}-{sequence}.tmp", std::process::id());
     replace_contents(
-        path,
+        &path,
         interval.as_millis().to_string().as_bytes(),
         (&staging, 0o666),
     )

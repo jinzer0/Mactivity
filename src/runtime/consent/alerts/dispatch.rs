@@ -16,7 +16,7 @@ impl MonitorSession {
                 }
                 let event = &alert.event;
                 let title = match event.resource {
-                    Resource::Cpu => "CPU 지속 부하",
+                    Resource::Cpu => "CPU 사용률 높음",
                     Resource::Ram => "메모리 압력 높음",
                     Resource::Gpu => continue,
                 };
@@ -27,7 +27,7 @@ impl MonitorSession {
                     delivery.send_failed = true;
                     continue;
                 };
-                let body = format!("{}초 동안 이어졌습니다.", event.duration.as_secs());
+                let body = format!("지속 시간: {}초", event.duration.as_secs());
                 let notification = LocalNotification {
                     id,
                     title,
