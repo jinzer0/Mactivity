@@ -51,8 +51,8 @@ async fn diagnosis_session_owner(cx: &mut TestAppContext) {
     });
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.click("advanced-sensors", cx);
         window.press("cmd-,", cx);
+        window.click("advanced-sensors", cx);
         window.click("interval-10000", cx);
         window.press("escape", cx);
     })
@@ -89,7 +89,6 @@ async fn diagnosis_session_owner(cx: &mut TestAppContext) {
         assert_eq!(starts, 1, "reopening started another collector");
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(window.find("advanced-sensors").checked(), Some(true));
             assert_eq!(window.find("sampling-interval").value(), Some("10초"));
             assert!(
                 window
@@ -98,6 +97,9 @@ async fn diagnosis_session_owner(cx: &mut TestAppContext) {
                     .unwrap()
                     .contains(&format!("{value}%"))
             );
+            window.press("cmd-,", cx);
+            assert_eq!(window.find("advanced-sensors").checked(), Some(true));
+            window.press("escape", cx);
         })
         .unwrap();
     }
@@ -117,6 +119,7 @@ async fn diagnosis_session_owner(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("cpu-ring").label().unwrap().contains("79%"));
+        window.press("cmd-,", cx);
         window.click("advanced-sensors", cx);
         assert_eq!(window.find("advanced-sensors").checked(), Some(false));
     })
@@ -173,7 +176,9 @@ fn check_exit(cx: &mut TestAppContext, sandbox: &IntervalSandbox, exit: Exit) {
         let handle = cx.update(|cx| cx.windows()[0]);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
+            window.press("cmd-,", cx);
             assert_eq!(window.find("advanced-sensors").checked(), Some(false));
+            window.press("escape", cx);
         })
         .unwrap();
         match exit {

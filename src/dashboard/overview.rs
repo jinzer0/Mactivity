@@ -5,14 +5,14 @@ use super::{
     power_flow::diagram,
     resource_tab, tab_name,
     visual::{
-        Metrics, TraceUnit, compact_fact, fact, heading, hint, memory_capacity, missing, number,
-        percent, quantity, recovered, resource_percent, ring, scalar, section, system, trace,
-        with_reason,
+        Metrics, TraceUnit, compact_fact, fact, heading, hint, memory_capacity, memory_size,
+        missing, number, observed, percent, quantity, recovered, resource_percent, ring, scalar,
+        section, system, trace, with_reason,
     },
 };
 use crate::dashboard_model::{
-    DashboardSample, PowerPresentation, Resource, RingBand, RingPresentation, Tab, TrendKey,
-    compact, current_value,
+    DashboardSample, PowerPresentation, Resource, RingPresentation, Tab, TrendKey, compact,
+    current_value,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -25,7 +25,7 @@ use gpui_kit::*;
 use mactivity::{
     metrics::{Missing, Observation, PowerPoint, Reading, Unit},
     power::{Charge, Flow},
-    system::{SensorScope, decimal_gigabytes},
+    system::SensorScope,
 };
 
 #[cfg(all(test, debug_assertions))]
@@ -62,31 +62,6 @@ impl DashboardView {
         m: Metrics,
         cx: &mut Context<Self>,
     ) -> Div {
-        let legend = h_flex()
-            .gap_x_3()
-            .gap_y_1()
-            .flex_wrap()
-            .child(hint(m, "링 사용률").font_weight(FontWeight::SEMIBOLD))
-            .children(
-                [
-                    (RingBand::Normal, "60% 미만"),
-                    (RingBand::Caution, "60% 이상 · 85% 미만"),
-                    (RingBand::High, "85% 이상"),
-                    (RingBand::Unavailable, "— 미측정"),
-                ]
-                .into_iter()
-                .map(|(band, label)| {
-                    h_flex()
-                        .gap_1()
-                        .child(div().size_2().rounded_full().bg(m.band(band)))
-                        .child(hint(m, label))
-                }),
-            );
-        let (inline_legend, below_legend) = if narrow {
-            (None, Some(legend))
-        } else {
-            (Some(legend), None)
-        };
         let cards = div()
             .flex()
             .min_w_0()
@@ -123,18 +98,10 @@ impl DashboardView {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_2()
-                            .child(heading("시스템 사용량").flex_shrink_0())
-                            .children(inline_legend)
-                            .child(hint(m, "최근 60초 · 0–100%").flex_shrink_0()),
-                    )
+                    .child(heading("시스템 사용량"))
                     .when_some(sample, |row, sample| {
                         row.child(self.leader_strip(Some(sample), m, cx))
-                    })
-                    .children(below_legend),
+                    }),
             )
             .child(
                 div()
@@ -280,7 +247,7 @@ fn resource_stats(sample: Option<&DashboardSample>, r: Resource, verbose: bool, 
             let s = match system {
                 Observation::Measured(s) | Observation::Partial { subtotal: s, .. } => s,
                 Observation::Missing(reason) => {
-                    return body.child(compact_fact(m, "온도 · 클럭", missing(reason)));
+                    return body.child(compact_fact(m, "온도 · 동작 속도", missing(reason)));
                 }
             };
             let readings: Vec<_> = s
@@ -301,10 +268,10 @@ fn resource_stats(sample: Option<&DashboardSample>, r: Resource, verbose: bool, 
                 && let Observation::Missing(reason) = first.value
                 && readings.iter().all(|s| s.value == first.value)
             {
-                return body.child(compact_fact(m, "온도 · 클럭", missing(reason)));
+                return body.child(compact_fact(m, "온도 · 동작 속도", missing(reason)));
             }
             body.child(sensor(&readings, Unit::Celsius, "온도", m, verbose))
-                .child(sensor(&readings, Unit::Hertz, "클럭", m, verbose))
+                .child(sensor(&readings, Unit::Hertz, "동작 속도", m, verbose))
         }
         Resource::Ram => {
             let bytes = |reading: fn(&mactivity::system::MemorySample) -> &_| {
@@ -331,14 +298,27 @@ fn resource_stats(sample: Option<&DashboardSample>, r: Resource, verbose: bool, 
                 DashboardSample::memory_pressure,
             ));
             if !verbose {
-                return body.child(compact_fact(m, format!("메모리 압력 {pressure}"), capacity));
+                return body.child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_x_1()
+                        .child(measured_value(
+                            hint(m, format!("메모리 압력 {pressure}")),
+                            "memory-pressure",
+                            "메모리 압력",
+                            pressure,
+                        ))
+                        .child(number(capacity).text_xs().line_height(relative(1.2))),
+                );
             }
             body.child(measured_fact(m, "memory-pressure", "메모리 압력", pressure))
                 .child(fact(m, "사용량 / 전체 용량", capacity))
                 .child(fact(
                     m,
                     "스왑 사용",
-                    quantity(decimal_gigabytes(bytes(|m| &m.swap)), 2, " GB"),
+                    observed(bytes(|m| &m.swap), memory_size),
                 ))
         }
     }
@@ -672,10 +652,6 @@ fn power_overview(
         h_flex().items_start().gap_2().children(
             [
                 (flow_name(PowerPoint::MacInputDc), PowerPoint::MacInputDc),
-                (
-                    flow_name(PowerPoint::WholeMacConsumption),
-                    PowerPoint::WholeMacConsumption,
-                ),
                 (battery_label, PowerPoint::BatteryFlow),
             ]
             .map(|(label, point)| {
@@ -725,10 +701,18 @@ pub(super) fn battery(view: &DashboardView, narrow: bool, m: Metrics, animate: b
                 (
                     PowerPoint::WholeMacConsumption,
                     "battery-consumption",
-                    Resource::Ram,
+                    m.consumption_trace,
                 ),
-                (PowerPoint::MacInputDc, "battery-dc-input", Resource::Gpu),
-                (PowerPoint::BatteryFlow, "battery-flow", Resource::Cpu),
+                (
+                    PowerPoint::MacInputDc,
+                    "battery-dc-input",
+                    m.trace(Resource::Gpu),
+                ),
+                (
+                    PowerPoint::BatteryFlow,
+                    "battery-flow",
+                    m.trace(Resource::Cpu),
+                ),
             ]
             .map(|(point, channel, color)| {
                 let reading = snapshot.map_or(Observation::Missing(gap), |(sample, power)| {
@@ -753,7 +737,7 @@ pub(super) fn battery(view: &DashboardView, narrow: bool, m: Metrics, animate: b
                         trace(
                             m,
                             sample.timeline(&TrendKey::Power(point)),
-                            m.trace(color),
+                            color,
                             POWER_TRACE_HEIGHT,
                             TraceUnit::Watts,
                         )

@@ -514,6 +514,7 @@ pub struct DashboardSample {
     apps: Vec<AppPresentation>,
     apps_reason: Option<Missing>,
     skipped: [usize; 3],
+    unreadable_pids: Vec<(i32, Missing)>,
     rankings: AppRankings,
     power: Option<PowerPresentation>,
     history: Vec<Arc<TrendFrame>>,
@@ -651,7 +652,7 @@ impl DashboardStream {
                 .flat_map(|snapshot| &snapshot.groups)
                 .map(|group| &group.owner),
         );
-        let (apps, apps_reason, skipped) = match app_input {
+        let (apps, apps_reason, skipped, unreadable_pids) = match app_input {
             Ok(snapshot) => {
                 let apps = snapshot
                     .groups
@@ -687,9 +688,10 @@ impl DashboardStream {
                         snapshot.skipped_stale,
                         snapshot.skipped_unavailable,
                     ],
+                    snapshot.unreadable_pids,
                 )
             }
-            Err(reason) => (Vec::new(), Some(reason), [0; 3]),
+            Err(reason) => (Vec::new(), Some(reason), [0; 3], Vec::new()),
         };
         self.sequence = self.sequence.wrapping_add(1);
         let mut sample = DashboardSample {
@@ -702,6 +704,7 @@ impl DashboardStream {
             apps,
             apps_reason,
             skipped,
+            unreadable_pids,
             power: frame
                 .power
                 .map(|raw| PowerPresentation::new(raw, frame.stamp)),
@@ -1549,6 +1552,7 @@ mod tests {
             skipped_denied: 0,
             skipped_stale: 0,
             skipped_unavailable: 0,
+            unreadable_pids: Vec::new(),
             groups: vec![AppGroup {
                 owner: browser(),
                 usage: raw_usage(browser(), at, Measured(25.0)),
@@ -1581,6 +1585,90 @@ mod tests {
         assert_eq!(app.activity().text(Resource::Ram), "<0.1 MB");
         assert_eq!(app.processes()[0].activity().text(Resource::Cpu), "<0.1%");
         assert_eq!(app.processes()[1].activity().text(Resource::Cpu), "0%");
+    }
+
+    #[test]
+    fn unreadable_selected_process_uses_its_own_skip_reason_while_owner_remains() {
+        let base = Instant::now();
+        let mut stream = DashboardStream::default();
+        let mut window = WindowState::default();
+        let first = stream.present(cpu_frame(base, 1_000, (0, 0))).unwrap();
+        window.apply(&first);
+        let id = first.app(&browser()).unwrap().processes()[1].id();
+        window.select_app(Resource::Cpu, browser());
+        window.select_process(Resource::Cpu, id);
+
+        let mut frame = cpu_frame(base, 1_000, (1_000, 1_000));
+        let apps = frame.apps.as_mut().unwrap();
+        apps.groups[0].members.pop();
+        apps.record_skip(999, Missing::PermissionDenied);
+        apps.record_skip(id.pid, Missing::Stale);
+        apps.record_skip(1000, Missing::Unavailable);
+        let partial = stream.present(frame).unwrap();
+        window.apply(&partial);
+        assert_eq!(partial.skipped(), [1, 1, 1]);
+        assert!(matches!(
+            window.process_selection(Resource::Cpu, &partial),
+            ProcessSelection::Unavailable(Missing::Stale)
+        ));
+    }
+
+    #[test]
+    fn unreadable_selected_process_needs_evidence_of_absence_or_replacement() {
+        let base = Instant::now();
+        let apps = |second| raw_apps(stamp(base, second), [Measured(1.0), Measured(24.0)]);
+        let mut stream = DashboardStream::default();
+        let mut window = WindowState::default();
+        let mut publish = |window: &mut WindowState, apps: AppSnapshot| {
+            let sample = stream
+                .present(ProducerFrame::new(apps.stamp).with_apps(Ok(apps)))
+                .unwrap();
+            window.apply(&sample);
+            sample
+        };
+        let first = publish(&mut window, apps(0));
+        let id = first.app(&browser()).unwrap().processes()[1].id();
+        window.select_app(Resource::Cpu, browser());
+        window.select_process(Resource::Cpu, id);
+
+        // A count-only fixture cannot say which PID was skipped.
+        let mut incomplete = apps(1);
+        incomplete.groups[0].members.pop();
+        incomplete.skipped_stale = 1;
+        let unknown = publish(&mut window, incomplete);
+        assert!(matches!(
+            window.process_selection(Resource::Cpu, &unknown),
+            ProcessSelection::Unavailable(Missing::Unavailable)
+        ));
+
+        // A verified identity can move out of its app when the path read fails.
+        let mut moved = apps(2);
+        let group = &mut moved.groups[0];
+        group.owner = Owner::Unassigned;
+        group.usage = raw_usage(Owner::Unassigned, moved.stamp, Measured(25.0));
+        group.members[1].path_error = Some(Missing::PermissionDenied);
+        let unassigned = publish(&mut window, moved);
+        assert!(matches!(
+            window.process_selection(Resource::Cpu, &unassigned),
+            ProcessSelection::Unavailable(Missing::PermissionDenied)
+        ));
+
+        let recovered = publish(&mut window, apps(3));
+        assert!(matches!(
+            window.process_selection(Resource::Cpu, &recovered),
+            ProcessSelection::Live(process) if process.id() == id
+        ));
+
+        let mut reused = apps(4);
+        reused.skipped_stale = 1;
+        let replacement = &mut reused.groups[0].members[1];
+        replacement.id.start_unix_micros += 1;
+        replacement.usage = raw_usage(replacement.id, reused.stamp, Measured(24.0));
+        let replaced = publish(&mut window, reused);
+        assert!(matches!(
+            window.process_selection(Resource::Cpu, &replaced),
+            ProcessSelection::Exited(old) if old == id
+        ));
     }
 
     #[test]

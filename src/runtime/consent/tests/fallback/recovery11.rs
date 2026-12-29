@@ -25,10 +25,7 @@ fn record_status(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<Str
 }
 
 fn reports_access_failure(text: &str) -> bool {
-    text.contains("실패")
-        && ["접근", "읽기", "조회"]
-            .iter()
-            .any(|&word| text.contains(word))
+    text.contains("높은 사용량 기록을 읽지 못")
 }
 
 type PanelStatuses = [(&'static str, Option<String>); 2];
@@ -125,7 +122,7 @@ fn recovery11_summary_access_restored(cx: &mut TestAppContext) {
         "restoring summary access must preserve saved consent without resuming recording"
     );
     for ((resource, rows, _), (expected_resource, expected_reading)) in
-        panels.iter().zip([("CPU", "90%"), ("RAM", "8000 MB")])
+        panels.iter().zip([("CPU", "90%"), ("RAM", "8 GB")])
     {
         assert_eq!(resource.as_deref(), Some(expected_resource));
         assert!(
@@ -218,7 +215,7 @@ fn recovery12_staging_access_restored(cx: &mut TestAppContext) {
     let settings = record_status(cx, window);
     let panels = restored_panels(cx, window);
     for ((resource, rows, _), (expected_resource, expected_reading)) in
-        panels.iter().zip([("CPU", "90%"), ("RAM", "8000 MB")])
+        panels.iter().zip([("CPU", "90%"), ("RAM", "8 GB")])
     {
         assert_eq!(resource.as_deref(), Some(expected_resource));
         assert!(

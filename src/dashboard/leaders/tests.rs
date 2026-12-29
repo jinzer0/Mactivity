@@ -111,7 +111,7 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
                 window.render_frame(cx);
                 for (id, label) in [
                     (CPU_BROWSER, "CPU 1위 · Browser · 24% · 앱 상세 열기"),
-                    (RAM_EDITOR, "RAM 1위 · Editor · 2000 MB · 앱 상세 열기"),
+                    (RAM_EDITOR, "RAM 1위 · Editor · 2 GB · 앱 상세 열기"),
                 ] {
                     let leader = window.try_find(id);
                     assert_eq!(
@@ -146,7 +146,7 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
         );
         assert_eq!(
             window.find(RAM_BROWSER).label(),
-            Some("RAM 1위 · Browser · 3000 MB · 앱 상세 열기")
+            Some("RAM 1위 · Browser · 3 GB · 앱 상세 열기")
         );
         for _ in 0..20 {
             if window.find(RAM_BROWSER).focused() == Some(true) {

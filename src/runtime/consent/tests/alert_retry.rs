@@ -151,7 +151,7 @@ fn recovery17_alert_retry_in_progress(cx: &mut TestAppContext) {
     assert!(
         alert
             .as_deref()
-            .is_some_and(|text| text.contains("저장 중")),
+            .is_some_and(|text| text.contains("저장하고 있습니다.")),
         "settings must show that alert off is saving: {alert:?}"
     );
     assert!(!retry_present, "active retry must hide the retry button");
@@ -263,9 +263,9 @@ fn recovery18_retry_cancelled(cx: &mut TestAppContext) {
     let (notify, record, saving_notice) = saving_frame.unwrap();
     assert_eq!((notify, record), (Some(true), Some(true)));
     assert!(
-        saving_notice
-            .as_deref()
-            .is_some_and(|text| reports_stopped_recording(text) && text.contains("저장 중")),
+        saving_notice.as_deref().is_some_and(
+            |text| reports_stopped_recording(text) && text.contains("저장하고 있습니다.")
+        ),
         "recording must show stopped while saving: {saving_notice:?}"
     );
 }

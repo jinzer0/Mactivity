@@ -103,8 +103,8 @@ fn diagnosis_resident_windows(cx: &mut TestAppContext) {
         assert_eq!(window.find("menu-bar-visible").checked(), Some(true));
         window.click("menu-metric-ram", cx);
         window.click("interval-500", cx);
-        window.press("escape", cx);
         window.click("advanced-sensors", cx);
+        window.press("escape", cx);
         window.press("cmd-2", cx);
         window.click("app-sort-name", cx);
         window.click("app-row:/Fixture/Editor.app", cx);
@@ -199,8 +199,10 @@ fn diagnosis_resident_windows(cx: &mut TestAppContext) {
         );
         assert_eq!(window.find("app-sort-name").selected(), Some(true));
         assert_eq!(window.find("app-pin").selected(), Some(true));
-        assert_eq!(window.find("advanced-sensors").checked(), Some(true));
         assert_eq!(window.find("sampling-interval").value(), Some("0.5초"));
+        window.press("cmd-,", cx);
+        assert_eq!(window.find("advanced-sensors").checked(), Some(true));
+        window.press("escape", cx);
         window.press("cmd-q", cx);
     });
     late(MenuAction::OpenDashboard);

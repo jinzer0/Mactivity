@@ -2,12 +2,47 @@ mod measurements;
 
 use super::super::tests::{open, publish};
 use crate::fixtures::FixtureStep;
-use gpui_kit::{AppContext, TestAppContext, px, size, test::TestWindowExt};
+use gpui_kit::{AppContext, Focusable, TestAppContext, px, size, test::TestWindowExt};
 use std::time::Duration;
 
 const BROWSER: &str = "app-row:/Fixture/Browser.app";
 const EDITOR: &str = "app-row:/Fixture/Editor.app";
 const HELPER: &str = "process-102-1";
+
+#[gpui_kit::test]
+fn unsupported_gpu_keeps_system_usage_and_does_not_capture_app_search(cx: &mut TestAppContext) {
+    let (handle, view, mut fixture, at) = open(cx);
+    publish(cx, &view, &mut fixture, at);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("cmd-3", cx);
+        assert_eq!(window.find("gpu-device-usage").value(), Some("25%"));
+        assert_eq!(
+            window.find("gpu-device-usage").label(),
+            Some("Mac 전체 GPU 사용률")
+        );
+        assert!(window.try_find("app-search").is_none());
+        assert!(window.try_find(BROWSER).is_none());
+        assert!(window.try_find("process-inspector").is_none());
+        window.press("cmd-f", cx);
+        assert!(view.read(cx).focus.is_focused(window));
+        for tab in ["cmd-2", "cmd-4"] {
+            window.press(tab, cx);
+            assert!(window.find("app-search").visible());
+            window.press("cmd-f", cx);
+            assert!(
+                view.read(cx)
+                    .search_for(view.read(cx).resource().unwrap())
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(window.find(BROWSER).visible());
+            assert!(window.find("process-inspector").visible());
+        }
+    })
+    .unwrap();
+}
 
 #[gpui_kit::test]
 fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
@@ -56,7 +91,13 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
         assert!(window.find(BROWSER).bounds().top() < window.find(EDITOR).bounds().top());
         window.press("cmd-4", cx);
         assert_eq!(window.find("app-sort-fixed").selected(), Some(true));
-        assert!(window.find(BROWSER).label().unwrap().contains("관심 앱"));
+        assert!(
+            window
+                .find(BROWSER)
+                .label()
+                .unwrap()
+                .contains("맨 위에 고정됨")
+        );
         window.click("app-sort-name", cx);
         window.press("cmd-2", cx);
         assert_eq!(window.find("app-sort-usage").selected(), Some(true));
@@ -74,7 +115,7 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
         assert!(window.try_find("process-101-1").is_none());
         assert!(window.find(HELPER).visible());
         assert_eq!(window.find("app-total-cpu").value(), Some("6%"));
-        assert_eq!(window.find("app-total-memory").value(), Some("3000 MB"));
+        assert_eq!(window.find("app-total-memory").value(), Some("3 GB"));
         assert_eq!(window.find("app-total-read").value(), Some("0.20 MB/s"));
         assert_eq!(window.find("app-total-write").value(), Some("0.10 MB/s"));
         assert!(
@@ -95,20 +136,6 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
         window.press("escape", cx);
         assert_eq!(window.find(BROWSER).focused(), Some(true));
 
-        window.press("cmd-3", cx);
-        assert!(window.find("gpu-app-unsupported").visible());
-        assert_eq!(window.find("gpu-device-usage").value(), Some("24%"));
-        window.click(BROWSER, cx);
-        assert!(window.within(BROWSER).try_find("app-metric").is_none());
-        assert!(window.try_find("app-resource-trend").is_none());
-        assert!(window.find("app-total-cpu").visible());
-        window.click(HELPER, cx);
-        assert!(window.within(HELPER).try_find("app-metric").is_none());
-        assert_eq!(
-            window.find("selected-process").label(),
-            Some("Renderer Helper · PID 102")
-        );
-        window.press("cmd-2", cx);
         window.press("cmd-f", cx);
         window.press("cmd-a", cx);
         window.press("backspace", cx);
@@ -133,7 +160,10 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
                 .contains("PID 102")
         );
         window.press("down", cx);
-        assert_eq!(window.find("process-inspector").label(), Some("기타"));
+        assert_eq!(
+            window.find("process-inspector").label(),
+            Some("기타 (소속 앱 미확인)")
+        );
         window.press("up", cx);
         assert_eq!(window.find(BROWSER).focused(), Some(true));
         window.click(HELPER, cx);

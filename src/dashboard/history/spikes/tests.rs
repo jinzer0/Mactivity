@@ -1,4 +1,6 @@
 use super::{DashboardView, SpikeMeasurement, SpikeSummary, clock_text};
+mod states;
+
 use crate::{
     dashboard_model::{DashboardStream, history::SampleKey},
     fixtures::{DiagnosisFixture, FixtureKind, FixtureStream},
@@ -148,6 +150,10 @@ fn spike_summary_and_detail_share_the_observation_before_midnight(cx: &mut TestA
         .update_window(window, |_, win, cx| {
             win.press("cmd-2", cx);
             win.click("spike-summaries", cx);
+            assert_eq!(
+                win.find("spike-summaries").label(),
+                Some("높은 사용량 기록 접기")
+            );
             let row = win.find("spike-reading").label().unwrap().to_owned();
             win.click(("spike-history", event_key.sequence()), cx);
             row

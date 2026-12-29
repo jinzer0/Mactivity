@@ -52,7 +52,7 @@ impl DashboardView {
         let current = self.state.sort_mode(resource);
         h_flex().flex_wrap().gap_1().children(
             [
-                (SortMode::Fixed, "app-sort-fixed", "순서 고정"),
+                (SortMode::Fixed, "app-sort-fixed", "목록 순서 유지"),
                 (SortMode::Usage, "app-sort-usage", "사용량순"),
                 (SortMode::Name, "app-sort-name", "이름순"),
             ]
@@ -74,9 +74,9 @@ impl DashboardView {
         selection_button(
             "app-pin",
             if pinned {
-                "관심 앱 해제"
+                "맨 위 고정 해제"
             } else {
-                "관심 앱 고정"
+                "맨 위에 고정"
             },
             pinned,
         )

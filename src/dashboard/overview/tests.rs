@@ -11,6 +11,103 @@ use mactivity::{
 use std::{sync::Arc, time::Duration};
 
 #[gpui_kit::test]
+fn ram_capacity_ring_is_independent_of_memory_pressure(cx: &mut TestAppContext) {
+    use Observation::{Measured, Missing as Gap};
+
+    let (handle, view, fixture, at) = open(cx);
+    let mut stream = DashboardStream::default();
+    let mut previous = Stamp { at, epoch: 1 };
+    for (used_bytes, pressure, ring, status) in [
+        (
+            Measured(13_600_000_000),
+            Measured(MemoryPressure::Normal),
+            "85%",
+            "낮음",
+        ),
+        (
+            Measured(13_600_000_000),
+            Measured(MemoryPressure::Warning),
+            "85%",
+            "상승",
+        ),
+        (Measured(0), Measured(MemoryPressure::Warning), "0%", "상승"),
+        (
+            Gap(Missing::Unavailable),
+            Measured(MemoryPressure::Critical),
+            "—",
+            "높음",
+        ),
+        (
+            Measured(0),
+            Gap(Missing::Unavailable),
+            "0%",
+            "— · 측정 불가",
+        ),
+    ] {
+        let stamp = Stamp {
+            at: previous.at + Duration::from_secs(1),
+            ..previous
+        };
+        let frame = fixture.diagnosis_frame(
+            stamp,
+            DiagnosisFixture {
+                cadence: Default::default(),
+                cpu: (Interval::between(previous, stamp).unwrap(), Measured(20.)),
+                used_bytes,
+                pressure: (stamp, pressure),
+                absent_app: None,
+            },
+        );
+        previous = stamp;
+        let sample = Arc::new(stream.present(frame));
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(sample, cx)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let card = window.within("overview-RAM");
+            let missing = if ring == "—" {
+                " · 측정값 없음"
+            } else {
+                ""
+            };
+            assert_eq!(
+                card.find("ram-ring").label(),
+                Some(format!("RAM 용량 사용률 {ring}{missing}").as_str())
+            );
+            let pressure = card.find("memory-pressure");
+            assert_eq!(pressure.label(), Some("메모리 압력"));
+            assert_eq!(pressure.value(), Some(status));
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn memory_sizes_use_compact_decimal_units_without_hiding_zero_or_gaps() {
+    use super::super::visual::{megabytes, memory_capacity};
+    use Observation::{Measured, Missing as Gap};
+
+    for (bytes, expected) in [
+        (0, "0 MB"),
+        (125_500_000, "125.5 MB"),
+        (1_250_000_000, "1.2 GB"),
+    ] {
+        assert_eq!(megabytes(bytes), expected);
+    }
+    assert_eq!(
+        memory_capacity(Measured(125_500_000), Measured(16_000_000_000)),
+        "125.5 MB / 16 GB"
+    );
+    assert_eq!(
+        memory_capacity(Measured(0), Measured(16_000_000_000)),
+        "0 MB / 16 GB"
+    );
+    assert_eq!(
+        memory_capacity(Gap(Missing::Unavailable), Measured(16_000_000_000)),
+        "— · 측정 불가 / 16 GB"
+    );
+}
+
+#[gpui_kit::test]
 fn partial_cpu_ratio_does_not_add_a_device_trace_point(cx: &mut TestAppContext) {
     let (handle, view, fixture, at) = open(cx);
     let mut stream = DashboardStream::default();

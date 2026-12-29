@@ -1,24 +1,24 @@
 use super::visual::{
     COLLECTION_HEIGHT, Metrics, compact_fact, fact, fact_with_value, heading, hint, missing,
-    number, scalar, section, system, transfer, transfer_rate,
+    number, section, system, transfer, transfer_rate,
 };
-use crate::dashboard_model::{DashboardSample, Resource, current_value};
+use crate::dashboard_model::{DashboardSample, Resource, current_value, missing_text};
 use gpui_kit::component::{
     Selectable,
     button::{Button, ButtonVariants},
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
-    apps::{LogicalIoScale, Owner},
+    apps::Owner,
     metrics::{Missing, Observation, Unit},
     system::{TransferScope, Volume},
 };
 use std::time::{Duration, Instant};
 
 pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, allows_motion: bool) -> Div {
-    const STARTUP_VOLUME: &str = "시동 볼륨";
+    const STARTUP_VOLUME: &str = "시동 디스크";
     let mut volumes = section(m, "여유 공간");
     let mut devices = section(m, "디스크 읽기·쓰기");
     match system(sample) {
@@ -26,20 +26,32 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, allows_motion: 
         | Observation::Partial {
             subtotal: native, ..
         } => {
-            match &native.volumes.default {
-                Observation::Measured(v) => volumes = volumes.child(volume(m, v, STARTUP_VOLUME)),
+            let startup = match &native.volumes.default {
+                Observation::Measured(v) => {
+                    let name = v.display_name.as_deref().unwrap_or(STARTUP_VOLUME);
+                    volumes = volumes.child(volume(m, v, name.to_owned()));
+                    name
+                }
                 Observation::Partial { reason, .. } | Observation::Missing(reason) => {
                     volumes = volumes.child(fact(m, STARTUP_VOLUME, missing(*reason)));
+                    STARTUP_VOLUME
                 }
-            }
+            };
+            let mut labels = std::collections::BTreeSet::from([startup.to_owned()]);
             let others = native.volumes.detail.iter().filter(
                 |v| !matches!(&native.volumes.default, Observation::Measured(d) if d.id == v.id),
             );
-            volumes = volumes.children(
-                others
-                    .enumerate()
-                    .map(|(i, v)| volume(m, v, format!("볼륨 {}", i + 1))),
-            );
+            volumes = volumes.children(others.enumerate().map(|(i, v)| {
+                let mut name = v
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| format!("볼륨 {}", i + 1));
+                // Distinct mounts can coincide after control characters are stripped.
+                while !labels.insert(name.clone()) {
+                    name = format!("{name} · {}", i + 1);
+                }
+                volume(m, v, name)
+            }));
             let disks = native
                 .transfers
                 .iter()
@@ -67,6 +79,7 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, allows_motion: 
 }
 
 const DIRECTIONS: [(&str, &str); 2] = [("logical-read", "읽기"), ("logical-write", "쓰기")];
+const IO_COLUMN_WIDTH: Rems = Rems(7.);
 const PROCESS_IO: &str = "프로세스별 읽기·쓰기";
 const SELECTION_TINT: Duration = Duration::from_millis(180);
 
@@ -86,7 +99,6 @@ struct AppIo {
     owner: Owner,
     name: SharedString,
     rates: [Observation<f64>; 2],
-    fractions: [Observation<f64>; 2],
     processes: Vec<ProcessIo>,
 }
 
@@ -115,25 +127,32 @@ impl LogicalIo {
         let Some(first) = apps.first() else {
             return Ok(Vec::new());
         };
-        // The sampler publishes both logical directions and all owners on one sweep window.
-        let scale = LogicalIoScale::new(
-            first.activity().usage().read.window,
-            apps.iter().map(|app| app.activity().usage()),
-        );
+        // Both directions and all owners belong to one sampler sweep.
+        let sweep = first.activity().usage().read.window;
         Ok(apps
             .into_iter()
             .map(|app| {
                 let usage = app.activity().usage();
                 let totals = [&usage.read, &usage.written];
-                let fractions = scale.fractions(usage);
                 AppIo {
                     owner: app.owner().clone(),
                     name: app.name().to_owned().into(),
-                    rates: std::array::from_fn(|i| match fractions[i] {
-                        Observation::Missing(reason) => Observation::Missing(reason),
-                        _ => current_value(totals[i], sample.stamp()),
+                    rates: totals.map(|reading| {
+                        if reading.window != sweep {
+                            return Observation::Missing(Missing::Stale);
+                        }
+                        if reading.unit != Unit::BytesPerSecond {
+                            return Observation::Missing(Missing::Unavailable);
+                        }
+                        match reading.value {
+                            Observation::Measured(n) | Observation::Partial { subtotal: n, .. }
+                                if !n.is_finite() || n < 0. =>
+                            {
+                                Observation::Missing(Missing::Unavailable)
+                            }
+                            _ => current_value(reading, sample.stamp()),
+                        }
                     }),
-                    fractions,
                     processes: app
                         .processes()
                         .iter()
@@ -243,17 +262,12 @@ impl RenderOnce for LogicalIo {
                 .selected(active)
                 .accessibility_label(app.name.clone())
                 .child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_1()
-                        .child(heading(app.name).truncate())
-                        .children(
-                            DIRECTIONS
-                                .into_iter()
-                                .zip(app.rates.into_iter().zip(app.fractions))
-                                .map(|(direction, values)| comparison_bar(m, direction, values)),
-                        ),
+                    io_row(heading(app.name).text_sm().flex_1().min_w_0().truncate()).children(
+                        DIRECTIONS
+                            .into_iter()
+                            .zip(app.rates)
+                            .map(|(direction, rate)| io_rate(m, direction, rate)),
+                    ),
                 )
                 .on_click(move |_, window, cx| {
                     state.update(cx, |selected, cx| {
@@ -275,6 +289,18 @@ impl RenderOnce for LogicalIo {
             .max_h(COLLECTION_HEIGHT)
             .overflow_y_scroll()
             .flex_1()
+            .child(
+                io_row(hint(m, "앱").flex_1().min_w_0())
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(m.border)
+                    .children(DIRECTIONS.map(|(id, label)| {
+                        io_column(hint(m, label))
+                            .id(format!("{id}-header"))
+                            .test_support()
+                    })),
+            )
             .children(rows);
         body.child(
             div()
@@ -300,35 +326,47 @@ impl RenderOnce for LogicalIo {
     }
 }
 
-fn comparison_bar(
+fn io_row(app: Div) -> Div {
+    h_flex().w_full().min_w_0().gap_2().items_start().child(app)
+}
+
+fn io_column(content: Div) -> Div {
+    h_flex()
+        .w(relative(0.3))
+        .max_w(IO_COLUMN_WIDTH)
+        .flex_shrink_0()
+        .justify_end()
+        .child(content)
+}
+
+fn io_rate(
     m: Metrics,
     (id, label): (&'static str, &'static str),
-    (rate, fraction): (Observation<f64>, Observation<f64>),
-) -> Div {
+    rate: Observation<f64>,
+) -> impl IntoElement {
     let value = transfer_rate(rate);
-    let width = scalar(rate).and(scalar(fraction)).unwrap_or_default();
-    v_flex()
-        .gap_1()
-        .child(compact_fact(m, label, value.clone()))
-        .child(
-            div()
-                .h_1()
-                .w_full()
-                .rounded_full()
-                .bg(m.track)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .id(id)
-                        .role(Role::Label)
-                        .aria_label(label)
-                        .aria_value(value)
-                        .test_support()
-                        .h_full()
-                        .w(relative(width as f32))
-                        .bg(m.trace(Resource::Cpu)),
-                ),
-        )
+    let content = match rate {
+        Observation::Measured(_) => number(value.clone()).text_xs(),
+        Observation::Missing(_) => hint(m, value.clone()),
+        Observation::Partial { subtotal, reason } => v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .justify_end()
+                    .child(number(transfer_rate(Observation::Measured(subtotal))).text_xs()),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .child(hint(m, format!("일부: {}", missing_text(reason)))),
+            ),
+    };
+    io_column(content)
+        .id(id)
+        .role(Role::Label)
+        .aria_label(label)
+        .aria_value(value)
+        .test_support()
 }
 
 fn process_inspector(m: Metrics, app: &mut AppIo, tint: Option<Hsla>) -> Div {
@@ -381,20 +419,45 @@ fn process_inspector(m: Metrics, app: &mut AppIo, tint: Option<Hsla>) -> Div {
     )
 }
 
-fn volume(m: Metrics, v: &Volume, name: impl Into<SharedString>) -> impl IntoElement {
+fn disk_size(bytes: u64) -> String {
+    // Decimal units. Round once from bytes; keep the second decimal for small
+    // values (e.g. 1.25 TB) and never round a nonzero remainder down to 0 GB.
+    let bytes = u128::from(bytes);
+    let mut divisor = 1;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        if bytes < 1000 * divisor {
+            break;
+        }
+        divisor *= 1000;
+        unit = next;
+    }
+    let scale = if bytes < 10 * divisor { 100 } else { 10 };
+    let rounded = (bytes * scale + divisor / 2) / divisor;
+    let whole = rounded / scale;
+    let fraction = (rounded % scale) * (100 / scale);
+    let digits = format!("{whole}.{fraction:02}");
+    format!(
+        "{} {unit}",
+        digits.trim_end_matches('0').trim_end_matches('.')
+    )
+}
+
+fn volume(m: Metrics, v: &Volume, name: String) -> impl IntoElement {
     let capacity = format!(
-        "{:.1} / {:.1} GB",
-        v.available_bytes as f64 / 1e9,
-        v.capacity_bytes as f64 / 1e9,
+        "{} 중 {} 남음",
+        disk_size(v.capacity_bytes),
+        disk_size(v.available_bytes),
     );
     fact_with_value(
         m,
-        name,
+        name.clone(),
         number(capacity.clone())
             .text_sm()
             .id("storage-volume-capacity")
             .role(Role::Label)
-            .aria_value(format!("{capacity} 남음"))
+            .aria_label(name)
+            .aria_value(capacity)
             .test_support(),
     )
     .id(format!("storage-volume-{}", v.id.0))
@@ -413,6 +476,40 @@ mod tests {
     };
     use mactivity::metrics::Stamp;
     use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn details_storage_keeps_small_free_space_distinct_from_zero() {
+        for (bytes, expected) in [
+            (0, "0 B"),
+            (1, "1 B"),
+            (1_500, "1.5 KB"),
+            (32_700_000, "32.7 MB"),
+            (1_250_000_000_000, "1.25 TB"),
+            (u64::MAX, "18.4 EB"),
+        ] {
+            assert_eq!(super::disk_size(bytes), expected);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn details_storage_distinguishes_named_peer_from_startup_disk(cx: &mut TestAppContext) {
+        use crate::dashboard::tests::{open, publish};
+        let (handle, view, mut fixture, at) = open(cx);
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-7", cx);
+            for (id, name) in [
+                ("storage-volume-1", "시동 디스크"),
+                ("storage-volume-2", "작업용 SSD"),
+            ] {
+                let capacity = window.within(id).find("storage-volume-capacity");
+                assert!(capacity.visible());
+                assert_eq!(capacity.label(), Some(name));
+            }
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn logical_io_tint_only_starts_for_a_different_app_selection(cx: &mut TestAppContext) {
@@ -473,11 +570,33 @@ mod tests {
                 ScrollDelta::Pixels(point(px(0.), px(-1200.))),
                 cx,
             );
+            for (id, expected) in [
+                ("logical-read", "0.20 MB/s"),
+                ("logical-write", "0.10 MB/s"),
+            ] {
+                let header = window.find(format!("{id}-header")).bounds();
+                for app in [BROWSER, EDITOR] {
+                    let cell = window.within(app).find(id);
+                    assert_eq!(cell.value(), Some(expected));
+                    assert_eq!(cell.bounds().right(), header.right());
+                    assert_eq!(cell.bounds().left(), header.left());
+                }
+            }
         })
         .unwrap();
         clock.advance_clock(Duration::from_millis(180));
         assert_eq!(tint_alpha(cx), None);
         click(cx, BROWSER);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(BROWSER).selected(), Some(true));
+            assert_eq!(
+                window.find("storage-process-inspector").label(),
+                Some("Browser")
+            );
+            assert!(window.find("storage-process-101-1").visible());
+        })
+        .unwrap();
         assert_eq!(
             tint_alpha(cx),
             Some(0.14),

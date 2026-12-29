@@ -24,7 +24,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{InputEvent, InputState},
-    switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -443,6 +442,13 @@ impl DashboardView {
                 cx.emit(DashboardEvent::IntervalChanged(*interval));
             }
             SettingsEvent::Dismiss => self.settings.close(&self.focus, window, cx),
+            SettingsEvent::AdvancedSensors(enabled) => {
+                if self.advanced == *enabled {
+                    return;
+                }
+                self.advanced = *enabled;
+                cx.emit(DashboardEvent::AdvancedSensors(*enabled));
+            }
             SettingsEvent::Menu(change) => {
                 cx.emit(DashboardEvent::MenuChanged(*change));
             }
@@ -483,7 +489,7 @@ impl DashboardView {
 
     fn visible_owners(&self, cx: &App) -> Vec<Owner> {
         match (self.resource(), self.sample()) {
-            (Some(r), Some(sample)) => self
+            (Some(r), Some(sample)) if detail::app_browsing_supported(r, sample) => self
                 .state
                 .rows(r, sample, &self.search_for(r).read(cx).value())
                 .into_iter()
@@ -495,6 +501,22 @@ impl DashboardView {
 
     fn search_for(&self, resource: Resource) -> &Entity<InputState> {
         &self.search[resource_index(resource)]
+    }
+
+    fn sensor_settings_route(
+        &self,
+        m: Metrics,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex().items_start().gap_1().child(hint(m, reason)).child(
+            Button::new("open-sensor-settings")
+                .ghost()
+                .small()
+                .label("설정에서 추가 측정 켜기…")
+                .disabled(self.settings.is_open())
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+        )
     }
 
     fn switch_to(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -566,7 +588,12 @@ impl DashboardView {
                 self.detail_app_selected(resource, window, cx);
             }
             if inspect {
-                self.inspector.focus(window, cx);
+                if self
+                    .sample()
+                    .is_none_or(|sample| detail::app_browsing_supported(resource, sample))
+                {
+                    self.inspector.focus(window, cx);
+                }
             } else {
                 self.focus_row(&owner, window, cx);
             }
@@ -611,12 +638,47 @@ impl Render for DashboardView {
         let metrics = Metrics::new(window, cx).with_motion(window, cx, self);
         let narrow = metrics.stacked(window);
         let live = self.sample().filter(|_| self.interruption.is_none());
+        if tab == Tab::Gpu
+            && !self.settings.is_open()
+            && live.is_some_and(|sample| !detail::app_browsing_supported(Resource::Gpu, sample))
+            && (self.inspector.contains_focused(window, cx)
+                || self
+                    .search_for(Resource::Gpu)
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+                || self.rows.values().any(|row| row.is_focused(window)))
+        {
+            self.focus.focus(window, cx);
+        }
         let page = match (tab, live) {
             (Tab::Dashboard, sample) => self
                 .overview(sample, narrow, metrics, cx)
                 .into_any_element(),
-            (Tab::Battery, _) => {
-                overview::battery(self, narrow, metrics, self.allows_motion(cx)).into_any_element()
+            (Tab::Battery, sample) => {
+                let sensor_off = !self.advanced
+                    && sample
+                        .and_then(DashboardSample::power)
+                        .is_some_and(|power| {
+                            power.reading(PowerPoint::WholeMacConsumption).value
+                                == Observation::Missing(Missing::Disabled)
+                        });
+                v_flex()
+                    .gap_2()
+                    .when(sensor_off, |page| {
+                        page.child(self.sensor_settings_route(
+                            metrics,
+                            "Mac 소비 전력을 측정하려면 추가 측정을 켜세요.",
+                            cx,
+                        ))
+                    })
+                    .child(overview::battery(
+                        self,
+                        narrow,
+                        metrics,
+                        self.allows_motion(cx),
+                    ))
+                    .into_any_element()
             }
             (Tab::Network | Tab::Storage, _) if self.interruption.is_some() => {
                 Empty.into_any_element()
@@ -640,27 +702,6 @@ impl Render for DashboardView {
                 )
                 .into_any_element(),
         };
-        let sensors = v_flex()
-            .gap_1()
-            .p_2()
-            .border_t_1()
-            .border_color(metrics.border)
-            .child(
-                Switch::new("advanced-sensors")
-                    .label("고급 센서")
-                    .small()
-                    .disabled(self.settings.is_open())
-                    .color(metrics.trace(Resource::Cpu))
-                    .checked(self.advanced)
-                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                        if this.advanced != *checked {
-                            this.advanced = *checked;
-                            cx.emit(DashboardEvent::AdvancedSensors(*checked));
-                            cx.notify();
-                        }
-                    })),
-            )
-            .child(hint(metrics, "앱을 종료하면 꺼짐"));
         let rail = v_flex()
             .w(visual::RAIL_WIDTH)
             .flex_shrink_0()
@@ -708,9 +749,7 @@ impl Render for DashboardView {
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.switch_to(target, window, cx)),
                     )
-            }))
-            .child(div().flex_1())
-            .child(sensors);
+            }));
         let status = match (self.interruption, self.latest.as_deref()) {
             (Some(reason), _) => Some(reason.message()),
             (None, None) => Some("측정 중"),
@@ -720,6 +759,7 @@ impl Render for DashboardView {
         let cadence = interval_label(self.interval);
         let settings = self.settings.render(
             SettingsPresentation::new(metrics, self.interval, self.save_failed)
+                .with_advanced(self.advanced)
                 .with_menu(self.menu)
                 .with_consent(self.consent),
             cx.listener(Self::settings_event),
@@ -810,7 +850,9 @@ impl Render for DashboardView {
                     && !this.history.is_open()
                     && let Some(resource) = this.resource()
                     && this.interruption.is_none()
-                    && this.sample().is_some()
+                    && this
+                        .sample()
+                        .is_some_and(|sample| detail::app_browsing_supported(resource, sample))
                 {
                     this.search_for(resource)
                         .read(cx)
@@ -986,20 +1028,36 @@ mod tests {
         const EDITOR: &str = "app-row:/Fixture/Editor.app";
         let (window, view, mut fixture, at) = open(cx);
         cx.simulate_window_resize(window, size(px(width), px(height)));
+        let mut gpu_stream = DashboardStream::default();
+        let mut publish_gpu = |cx: &mut TestAppContext, at, browser, editor| {
+            let stamp = Stamp { at, epoch: 1 };
+            let mut apps = mixed_gpu_apps(stamp);
+            for (group, value) in apps.groups.iter_mut().zip([browser, editor]) {
+                group.usage.gpu.value = Observation::Measured(value);
+                group.members[0].usage.gpu.value = Observation::Measured(value);
+            }
+            let sample = gpu_stream
+                .present(ProducerFrame::new(stamp).with_apps(Ok(apps)))
+                .expect("ordered GPU fixture stamps");
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.update_snapshot(Arc::new(Ok(sample)), cx)
+                })
+            });
+        };
         let resources = [
             ("cmd-2", "CPU", ["24%", "3%"], ["6%", "32%"]),
-            ("cmd-3", "GPU", ["—", "—"], ["—", "—"]),
-            (
-                "cmd-4",
-                "RAM",
-                ["1000 MB", "2000 MB"],
-                ["3000 MB", "800 MB"],
-            ),
+            ("cmd-3", "GPU", ["12 ms/s", "2 ms/s"], ["3 ms/s", "20 ms/s"]),
+            ("cmd-4", "RAM", ["1 GB", "2 GB"], ["3 GB", "800 MB"]),
         ];
         for (index, (key, title, steady, crossover)) in resources.into_iter().enumerate() {
             let now = at + Duration::from_secs(2 * index as u64);
-            fixture.set_next(FixtureStep::Steady);
-            publish(cx, &view, &mut fixture, now);
+            if title == "GPU" {
+                publish_gpu(cx, now, 12., 2.);
+            } else {
+                fixture.set_next(FixtureStep::Steady);
+                publish(cx, &view, &mut fixture, now);
+            }
             let browser_first = cx
                 .update_window(window, |_, window, cx| {
                     window.render_frame(cx);
@@ -1027,8 +1085,13 @@ mod tests {
                 })
                 .unwrap();
 
-            fixture.set_next(FixtureStep::RankCrossover);
-            publish(cx, &view, &mut fixture, now + Duration::from_secs(1));
+            let next = now + Duration::from_secs(1);
+            if title == "GPU" {
+                publish_gpu(cx, next, 3., 20.);
+            } else {
+                fixture.set_next(FixtureStep::RankCrossover);
+                publish(cx, &view, &mut fixture, next);
+            }
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 let browser = window.find(BROWSER);
@@ -1140,11 +1203,7 @@ mod tests {
                     let text = value.map_or("—".into(), |v| format!("{v}%"));
                     cx.update_window(window, |_, window, cx| {
                         window.render_frame(cx);
-                        for (id, resource) in [
-                            ("cpu-ring", "CPU"),
-                            ("gpu-ring", "GPU"),
-                            ("ram-ring", "RAM"),
-                        ] {
+                        for (id, resource) in [("cpu-ring", "CPU"), ("gpu-ring", "GPU")] {
                             let measured = window.find(id);
                             assert_eq!(
                                 measured.label(),
@@ -1152,6 +1211,17 @@ mod tests {
                             );
                             assert!(measured.bounds().size.width > px(0.));
                         }
+                        let ram = window.find("ram-ring");
+                        let suffix = if value.is_none() {
+                            " · 측정값 없음"
+                        } else {
+                            ""
+                        };
+                        assert_eq!(
+                            ram.label(),
+                            Some(format!("RAM 용량 사용률 {text}{suffix}").as_str())
+                        );
+                        assert!(ram.bounds().size.width > px(0.));
                     })
                     .unwrap();
                 }
@@ -1440,8 +1510,27 @@ mod tests {
     fn search_stays_local_to_its_resource_and_sensor_switch_emits_only_on_change(
         cx: &mut TestAppContext,
     ) {
+        use mactivity::{power::SensorAccess, system::SensorScope};
         let (window, view, mut fixture, at) = open(cx);
-        publish(cx, &view, &mut fixture, at);
+        let stamp = Stamp { at, epoch: 1 };
+        let mut native = fixture_native(&mut fixture, stamp);
+        for reading in &mut native.system.sensors {
+            if reading.scope == SensorScope::Cpu {
+                reading.value = Observation::Missing(Missing::Disabled);
+            }
+        }
+        let base = FixtureStream::new(FixtureKind::Cpu40)
+            .sample(stamp)
+            .unwrap();
+        let mut power = base.power().unwrap().raw().clone();
+        power.sensors = SensorAccess::Off;
+        power.consumption.value = Observation::Missing(Missing::Disabled);
+        let native = ProducerFrame::new(stamp)
+            .with_system(Observation::Measured(native))
+            .with_power(power)
+            .with_apps(Ok(mixed_gpu_apps(stamp)));
+        let sample = Arc::new(DashboardStream::default().present(native));
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(sample, cx)));
         let events = Rc::new(RefCell::new(Vec::new()));
         let sink = events.clone();
         let _subscription =
@@ -1452,12 +1541,35 @@ mod tests {
             window.press("cmd-f", cx);
             window.input("102", cx);
             assert!(window.try_find("app-row:/Fixture/Editor.app").is_none());
-            window.press("cmd-3", cx);
+            window.press("cmd-4", cx);
             assert!(window.find("app-row:/Fixture/Editor.app").visible());
             window.press("cmd-2", cx);
             assert!(window.try_find("app-row:/Fixture/Editor.app").is_none());
-            assert!(window.find("advanced-sensors").visible());
-            window.click("advanced-sensors", cx);
+            assert!(window.try_find("advanced-sensors").is_none());
+            window.click("open-sensor-settings", cx);
+            assert_eq!(window.find("advanced-sensors").checked(), Some(false));
+            assert_eq!(
+                window.find("advanced-sensors-reset").label(),
+                Some("앱을 종료하면 꺼집니다.")
+            );
+            window.press("escape", cx);
+            assert!(window.try_find("advanced-sensors").is_none());
+            window.press("cmd-5", cx);
+            window.click("open-sensor-settings", cx);
+            assert_eq!(
+                window.find("advanced-sensors").label(),
+                Some("온도·전력 추가 측정")
+            );
+            for _ in 0..4 {
+                window.press("tab", cx);
+            }
+            assert_eq!(window.find("advanced-sensors").focused(), Some(true));
+            window.press("space", cx);
+            assert_eq!(window.find("advanced-sensors").checked(), Some(true));
+            window.press("escape", cx);
+            assert!(window.try_find("open-sensor-settings").is_none());
+            window.press("cmd-,", cx);
+            assert_eq!(window.find("advanced-sensors").checked(), Some(true));
         })
         .unwrap();
         cx.update(|cx| {
@@ -1468,7 +1580,12 @@ mod tests {
             })
         });
         assert_eq!(
-            &*events.borrow(),
+            events
+                .borrow()
+                .iter()
+                .filter(|event| !matches!(event, DashboardEvent::SettingsOpened))
+                .copied()
+                .collect::<Vec<_>>(),
             &[
                 DashboardEvent::AdvancedSensors(true),
                 DashboardEvent::ActivityChanged(Activity::Inactive),
@@ -1555,16 +1672,21 @@ mod tests {
             let text = value.map_or("—".into(), |value| format!("{value}%"));
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                for (id, name) in [
-                    ("cpu-ring", "CPU"),
-                    ("gpu-ring", "GPU"),
-                    ("ram-ring", "RAM"),
-                ] {
+                for (id, name) in [("cpu-ring", "CPU"), ("gpu-ring", "GPU")] {
                     assert_eq!(
                         window.find(id).label(),
                         Some(format!("{name} {text} · {band}").as_str())
                     );
                 }
+                let suffix = if value.is_none() {
+                    " · 측정값 없음"
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    window.find("ram-ring").label(),
+                    Some(format!("RAM 용량 사용률 {text}{suffix}").as_str())
+                );
             })
             .unwrap();
         }
@@ -1633,6 +1755,13 @@ mod tests {
                 let card = format!("overview-{resource}");
                 window.click(card.clone(), cx);
                 assert_eq!(window.find("view-title").label(), Some(resource));
+                if resource == "GPU" {
+                    assert!(window.find("gpu-device-usage").visible());
+                    assert!(window.try_find("app-search").is_none());
+                    assert!(window.try_find("process-inspector").is_none());
+                    window.press("cmd-1", cx);
+                    continue;
+                }
                 window.click("app-row:/Fixture/Browser.app", cx);
                 assert_eq!(window.find("process-inspector").focused(), Some(true));
                 window.press("cmd-1", cx);
@@ -1645,6 +1774,34 @@ mod tests {
                 );
                 window.press("cmd-1", cx);
             }
+        })
+        .unwrap();
+
+        let stamp = Stamp {
+            at: at + Duration::from_secs(1),
+            epoch: 1,
+        };
+        let native = fixture_native(&mut fixture, stamp);
+        let frame = ProducerFrame::new(stamp)
+            .with_system(Observation::Measured(native))
+            .with_apps(Ok(mixed_gpu_apps(stamp)));
+        let sample = Arc::new(DashboardStream::default().present(frame));
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(sample, cx)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("overview-GPU", cx);
+            assert_eq!(window.find("view-title").label(), Some("GPU"));
+            window.click("app-row:/Fixture/Browser.app", cx);
+            assert_eq!(window.find("process-inspector").focused(), Some(true));
+            window.click("process-102-1", cx);
+            window.press("cmd-1", cx);
+            window.click("overview-GPU", cx);
+            assert_eq!(window.find("process-inspector").label(), Some("Browser"));
+            assert_eq!(
+                window.find("selected-process").label(),
+                Some("Renderer Helper · PID 102 · 12 ms/s")
+            );
+            assert!(window.find("app-resource-trend").visible());
         })
         .unwrap();
     }
@@ -1732,7 +1889,98 @@ mod tests {
             skipped_denied: 0,
             skipped_stale: 0,
             skipped_unavailable: 0,
+            unreadable_pids: Vec::new(),
         }
+    }
+
+    pub(super) fn mixed_gpu_apps(stamp: Stamp) -> AppSnapshot {
+        let idle_io = [Observation::Measured(0.); 2];
+        let mut browser = fixture_app(("/Fixture/Browser.app", 102), stamp, idle_io);
+        browser.usage.gpu.value = Observation::Measured(12.);
+        browser.members[0].basename = "Renderer Helper".into();
+        browser.members[0].usage.gpu.value = Observation::Measured(12.);
+        let mut zero = fixture_app(("/Fixture/기타.app", 301), stamp, idle_io);
+        zero.usage.gpu.value = Observation::Measured(0.);
+        zero.members[0].usage.gpu.value = Observation::Measured(0.);
+        fixture_apps(
+            stamp,
+            vec![
+                browser,
+                fixture_app(("/Fixture/Editor.app", 201), stamp, idle_io),
+                zero,
+            ],
+        )
+    }
+
+    #[gpui_kit::test]
+    fn mixed_gpu_apps_keep_measured_search_selection_and_trend(cx: &mut TestAppContext) {
+        const BROWSER: &str = "app-row:/Fixture/Browser.app";
+        const EDITOR: &str = "app-row:/Fixture/Editor.app";
+        let (handle, view, mut fixture, at) = open(cx);
+        cx.simulate_window_resize(handle, size(px(1100.), px(1100.)));
+        let publish_apps = |cx: &mut TestAppContext, second, apps: fn(Stamp) -> AppSnapshot| {
+            let stamp = Stamp {
+                at: at + Duration::from_secs(second),
+                epoch: 1,
+            };
+            let sample = DashboardStream::default()
+                .present(ProducerFrame::new(stamp).with_apps(Ok(apps(stamp))));
+            cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(Arc::new(sample), cx)));
+        };
+        publish_apps(cx, 0, mixed_gpu_apps);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-3", cx);
+            let mut metric = |row| window.within(row).find("app-metric");
+            assert_eq!(metric(BROWSER).label(), Some("12 ms/s"));
+            assert_eq!(metric(EDITOR).label(), Some("— · 미지원"));
+            assert_eq!(metric("app-row:/Fixture/기타.app").label(), Some("0 ms/s"));
+            assert_eq!(
+                window
+                    .within("app-row:/Fixture/기타.app")
+                    .find("app-name")
+                    .label(),
+                Some("기타 (1)")
+            );
+            window.press("cmd-f", cx);
+            window.input("102", cx);
+            assert!(window.try_find(EDITOR).is_none());
+            window.click(BROWSER, cx);
+            assert!(window.find("app-resource-trend").visible());
+            assert_eq!(window.find("process-inspector").focused(), Some(true));
+        })
+        .unwrap();
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("gpu-device-usage").value(), Some("25%"));
+            assert!(window.try_find("sample-status").is_none());
+            assert!(window.try_find("app-search").is_none());
+            assert!(window.try_find("process-inspector").is_none());
+            window.press("cmd-f", cx);
+            window.press("cmd-4", cx);
+            assert_eq!(window.find("view-title").label(), Some("RAM"));
+        })
+        .unwrap();
+        publish_apps(cx, 2, |stamp| fixture_apps(stamp, Vec::new()));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-3", cx);
+            assert!(window.find("app-search").visible());
+            assert!(window.try_find(BROWSER).is_none());
+        })
+        .unwrap();
+        publish_apps(cx, 3, mixed_gpu_apps);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("process-inspector").label(), Some("Browser"));
+            assert!(window.find("app-resource-trend").visible());
+            assert!(
+                window.try_find(EDITOR).is_none(),
+                "GPU query should survive"
+            );
+        })
+        .unwrap();
     }
 
     fn fixture_native(fixture: &mut FixtureStream, stamp: Stamp) -> NativeSample {
@@ -1768,7 +2016,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn disk_compares_read_and_write_on_common_scales_and_preserves_owner_selection(
+    fn disk_compares_read_and_write_in_aligned_columns_and_preserves_owner_selection(
         cx: &mut TestAppContext,
     ) {
         use Observation::{Measured, Missing as Unmeasured};
@@ -1851,34 +2099,27 @@ mod tests {
                         "1.00 MB/s"
                     })
                 );
-                let width =
-                    |bar: &gpui_kit::test::ElementSnapshot| f32::from(bar.bounds().size.width);
+                for (direction, cells) in [
+                    ("read", [&a_read, &b_read]),
+                    ("write", [&a_write, &b_write]),
+                ] {
+                    let header = window.find(format!("logical-{direction}-header")).bounds();
+                    for cell in cells {
+                        assert_eq!(cell.bounds().left(), header.left());
+                        assert_eq!(cell.bounds().right(), header.right());
+                    }
+                }
                 if second == 0 {
                     assert_eq!(a_read.value(), Some("4.00 MB/s"));
                     assert_eq!(b_read.value(), Some("2.00 MB/s"));
-                    assert!(
-                        width(&b_read) > 1. && (width(&a_read) - 2. * width(&b_read)).abs() <= 1.
-                    );
-                    assert!(
-                        width(&a_write) > 1.
-                            && (width(&b_write) - 3. * width(&a_write)).abs() <= 1.
-                    );
                     window.click(A, cx);
                 } else {
                     assert_eq!(b_read.value(), Some("4.00 MB/s"));
                     if second == 1 {
                         assert_eq!(a_read.value(), Some("2.00 MB/s"));
-                        assert!(
-                            width(&a_read) > 1.
-                                && (width(&b_read) - 2. * width(&a_read)).abs() <= 1.
-                        );
                     } else {
                         assert_eq!(a_read.value(), Some("— · 권한 없음"));
                     }
-                    assert!(
-                        width(&b_write) > 1.
-                            && (width(&a_write) - 3. * width(&b_write)).abs() <= 1.
-                    );
                 }
                 assert_eq!(window.find(A).selected(), Some(true));
                 assert_eq!(
@@ -2059,8 +2300,8 @@ mod tests {
             ] {
                 let interface = window.within(scope);
                 for (id, label, expected) in [
-                    ("network-receive", "수신", receive),
-                    ("network-send", "송신", send),
+                    ("network-receive", "다운로드", receive),
+                    ("network-send", "업로드", send),
                 ] {
                     let rate = interface.find(id);
                     assert_eq!(rate.label(), Some(label));
@@ -2144,7 +2385,7 @@ mod tests {
             for id in ["storage-volume-1", "storage-volume-2"] {
                 assert_eq!(
                     window.within(id).find("storage-volume-capacity").value(),
-                    Some("600.0 / 1000.0 GB 남음")
+                    Some("1 TB 중 600 GB 남음")
                 );
             }
             for (id, label, value) in [

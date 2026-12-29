@@ -11,16 +11,18 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
     metrics::{Missing, Observation, Stamp},
-    system::{
-        NativeSample, TransferSample, TransferScope, decimal_gigabytes,
-        decimal_megabytes_per_second,
-    },
+    system::{NativeSample, TransferSample, TransferScope, decimal_megabytes_per_second},
 };
 use std::f32::consts::TAU;
 
 mod measurement;
+use measurement::transfer_axis_range;
+#[cfg(all(test, debug_assertions))]
+#[path = "transfer_qa_tests.rs"]
+mod transfer_qa_tests;
 pub(super) use measurement::{
-    measurement_text, megabytes, memory_capacity, observed, percent, resource_percent,
+    measurement_text, memory_capacity, memory_size, memory_size as megabytes, observed, percent,
+    resource_percent,
 };
 
 pub(super) const RAIL_WIDTH: Rems = Rems(10.);
@@ -52,6 +54,7 @@ pub(super) struct Metrics {
     pub normal: Hsla,
     pub caution: Hsla,
     pub high: Hsla,
+    pub(super) consumption_trace: Hsla,
     pub(super) power_recovery: Option<f32>,
     traces: [Hsla; 3],
     rings: [MetricMotion; 3],
@@ -89,8 +92,9 @@ impl Metrics {
                 t.yellow.darken(0.28)
             },
             high: t.red,
+            consumption_trace: t.chart_bearish,
             power_recovery: None,
-            traces: [accent, t.blue, t.chart_bearish],
+            traces: [accent, t.blue, t.muted_foreground],
             rings: [MetricMotion::default(); 3],
             hide_trace: false,
         }
@@ -290,22 +294,33 @@ pub(super) fn transfer(
     data: Option<&TransferSample>,
     sample: Option<&DashboardSample>,
 ) -> impl IntoElement {
-    let (name, labels, ids) = match &scope {
+    let (name, rows) = match &scope {
         TransferScope::Interface(id) => (
             id.clone(),
-            ["수신", "송신"],
-            ["network-receive".into(), "network-send".into()],
+            [
+                ("수신", "다운로드", "network-receive".into()),
+                ("송신", "업로드", "network-send".into()),
+            ],
         ),
         TransferScope::PhysicalDevice(id) => (
             format!("디스크 {id}"),
-            ["읽기", "쓰기"],
             [
-                format!("physical-read-{id}"),
-                format!("physical-write-{id}"),
+                ("읽기", "읽기", format!("physical-read-{id}")),
+                ("쓰기", "쓰기", format!("physical-write-{id}")),
             ],
         ),
     };
     let keys = [TrendKey::Incoming(scope.clone()), TrendKey::Outgoing(scope)];
+    let timelines = keys.map(|key| sample.map(|s| s.timeline(&key)));
+    // The native transfer producer publishes both byte rates for this same device/interface.
+    let pair_extent = timelines
+        .iter()
+        .flatten()
+        .flat_map(|timeline| timeline.points())
+        .filter_map(|p| scalar(p.value()))
+        .map(|bytes| (bytes * 1e-6) as f32)
+        .reduce(f32::max)
+        .map(|peak| (0., peak.max(0.)));
     v_flex()
         .id(format!("transfer-{name}"))
         .gap_2()
@@ -313,15 +328,12 @@ pub(super) fn transfer(
         .border_b_1()
         .border_color(m.border)
         .children(title.map(heading))
-        .children(labels.into_iter().zip(ids).zip(keys).enumerate().map(
-            |(i, ((label, id), key))| {
+        .children(rows.into_iter().zip(timelines).enumerate().map(
+            |(i, ((row_id, label, id), timeline))| {
                 let rate = data.map(|t| if i == 0 { &t.incoming } else { &t.outgoing });
                 let current = transfer_rate(match (rate, sample) {
                     (Some(reading), Some(s)) => current_value(reading, s.stamp()),
                     _ => Observation::Missing(Missing::Unavailable),
-                });
-                let total = data.map_or(Observation::Missing(Missing::Unavailable), |t| {
-                    t.cumulative[i]
                 });
                 let current_fact = fact(m, label, current.clone())
                     .id(id)
@@ -330,20 +342,17 @@ pub(super) fn transfer(
                     .aria_value(current)
                     .test_support();
                 v_flex()
-                    .id(label)
+                    .id(row_id)
                     .gap_1()
                     .child(current_fact)
-                    .child(hint(
-                        m,
-                        format!("누적 {}", quantity(decimal_gigabytes(total), 3, " GB")),
-                    ))
-                    .children(sample.map(|s| {
-                        trace(
+                    .children(timeline.map(|timeline| {
+                        trace_with_extent(
                             m,
-                            s.timeline(&key),
+                            timeline,
                             m.trace(Resource::Cpu),
                             TRANSFER_TRACE_HEIGHT,
                             TraceUnit::MegabytesPerSecond,
+                            pair_extent,
                         )
                     }))
             },
@@ -398,14 +407,21 @@ pub(super) fn ring(
     let text = reading.map_or_else(|| "—".into(), RingPresentation::text);
     let band = reading.map_or(RingBand::Unavailable, RingPresentation::band);
     let motion = m.ring_motion(resource, reading);
-    let status = match band {
-        RingBand::Normal => "정상",
-        RingBand::Caution => "주의",
-        RingBand::High => "높음",
-        RingBand::Unavailable => "측정값 없음",
+    let (label, color) = match (resource, band) {
+        (Resource::Ram, RingBand::Unavailable) => {
+            (format!("{name} 용량 사용률 {text} · 측정값 없음"), m.border)
+        }
+        (Resource::Ram, _) => (format!("{name} 용량 사용률 {text}"), m.trace(resource)),
+        (_, band) => {
+            let status = match band {
+                RingBand::Normal => "정상",
+                RingBand::Caution => "주의",
+                RingBand::High => "높음",
+                RingBand::Unavailable => "측정값 없음",
+            };
+            (format!("{name} {text} · {status}"), m.band(band))
+        }
     };
-    let label = format!("{name} {text} · {status}");
-    let color = m.band(band);
     div()
         .id(id)
         .role(Role::Group)
@@ -490,6 +506,17 @@ pub(super) fn trace(
     height: Rems,
     unit: TraceUnit,
 ) -> impl IntoElement {
+    trace_with_extent(m, timeline, color, height, unit, None)
+}
+
+fn trace_with_extent(
+    m: Metrics,
+    timeline: Timeline,
+    color: Hsla,
+    height: Rems,
+    unit: TraceUnit,
+    shared_extent: Option<(f32, f32)>,
+) -> impl IntoElement {
     if m.hide_trace {
         return Empty.into_any_element();
     }
@@ -517,7 +544,9 @@ pub(super) fn trace(
         })
         .collect();
     let percent = timeline.percent_range().is_some();
-    let extent = if percent {
+    let extent = if let Some(extent) = shared_extent {
+        extent
+    } else if percent {
         (0., 100.)
     } else {
         let min_span: f32 = if matches!(unit, TraceUnit::MegabytesPerSecond) {
@@ -531,7 +560,14 @@ pub(super) fn trace(
             .fold((0_f32, min_span), |(lo, hi), v| (lo.min(v), hi.max(v)))
     };
     let observations = points.iter().filter(|p| p.1.is_some()).count();
-    let axis = if observations == 0 {
+    let axis = if let Some((_, peak)) = shared_extent {
+        let range = transfer_axis_range(peak);
+        if observations == 0 {
+            format!("{range} · 측정값 없음")
+        } else {
+            range
+        }
+    } else if observations == 0 {
         "측정값 없음".into()
     } else if percent {
         "0–100%".into()
@@ -543,7 +579,12 @@ pub(super) fn trace(
         };
         format!("{:.digits$}–{:.digits$} {suffix}", extent.0, extent.1)
     };
-    let range = extent.1 - extent.0;
+    // A measured, all-idle pair has a zero baseline, but no positive measured range.
+    let range = if extent.0 == extent.1 {
+        1.
+    } else {
+        extent.1 - extent.0
+    };
     let alternative = if observations == 0 {
         format!("최근 {span}초 · {axis}")
     } else {
@@ -577,7 +618,7 @@ pub(super) fn trace(
                 .justify_between()
                 .gap_1()
                 .child(hint(m, format!("{span}초 전")))
-                .child(hint(m, axis))
+                .child(hint(m, axis).when(shared_extent.is_some(), |d| d.text_color(m.text)))
                 .child(hint(m, "현재")),
         )
         .into_any_element()

@@ -17,7 +17,7 @@ set -- \
     dashboard::tests::power_flow_distinguishes_independent_consumption_missing_and_real_zero \
     dashboard::tests::details_battery_separates_input_consumption_and_flow_through_transitions \
     dashboard::tests::details_network_keeps_zero_and_denied_distinct_without_adding_vpn_rates \
-    dashboard::network::route_tests::app_network_shows_one_state_when_all_rates_are_unsupported \
+    dashboard::network::route_tests::app_network_omits_unsupported_section_across_route_switch \
     dashboard::network::route_tests::app_network_keeps_rates_and_charts_when_support_is_mixed \
     dashboard::tests::details_storage_shared_volumes_and_physical_io_retain_independent_values \
     tests::cadence_selection_survives_tab_activation_and_visibility_changes \

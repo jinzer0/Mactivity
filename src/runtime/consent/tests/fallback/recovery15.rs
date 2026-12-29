@@ -97,6 +97,35 @@ fn settings_status(cx: &mut TestAppContext, window: AnyWindowHandle) -> Option<S
 }
 
 #[gpui_kit::test]
+fn saved_summary_confirmation_expires_with_its_contents(cx: &mut TestAppContext) {
+    let sandbox = IntervalSandbox::new();
+    let path = sandbox.path();
+    super::seed_recording(path.parent().unwrap(), &super::RETAINED_MEASUREMENTS);
+    let setup = start(cx, &path);
+    let window = setup.window;
+    drive(cx, window, |window, cx| window.press("cmd-,", cx));
+    super::click_setting(cx, window, "clear-spike-summaries");
+    drive(cx, window, |window, _| {
+        assert!(window.find("confirm-clear-summaries").visible());
+    });
+
+    setup.samples.clock.store(24 * 3600, Ordering::SeqCst);
+    setup.session.wake();
+    next_write(cx, &setup.receipts);
+    assert!(setup.session.diagnosis().unwrap().summaries.is_empty());
+    drive(cx, window, |window, cx| {
+        assert_eq!(window.find("clear-spike-summaries").disabled(), Some(true));
+        assert_eq!(
+            window.find("confirm-clear-summaries").disabled(),
+            Some(true)
+        );
+        window.press("escape", cx);
+        assert!(window.find("interval-settings").visible());
+    });
+    cx.update(MonitorSession::request_quit);
+}
+
+#[gpui_kit::test]
 fn recovery15_expiry_cleanup_status(cx: &mut TestAppContext) {
     let sandbox = IntervalSandbox::new();
     let path = sandbox.path();
@@ -139,7 +168,7 @@ fn recovery15_expiry_cleanup_status(cx: &mut TestAppContext) {
     assert_eq!(initial.summaries, [younger.clone(), older]);
     let [initial_cpu, initial_ram] = summary_panels(cx, window);
     assert!(matches!(initial_cpu.rows.as_slice(), [row] if row.ends_with("90%")));
-    assert!(matches!(initial_ram.rows.as_slice(), [row] if row.ends_with("8000 MB")));
+    assert!(matches!(initial_ram.rows.as_slice(), [row] if row.ends_with("8 GB")));
 
     // Block retention cleanup only: both events are committed and no live samples are sent.
     fs::create_dir(&fault).unwrap();
@@ -165,7 +194,14 @@ fn recovery15_expiry_cleanup_status(cx: &mut TestAppContext) {
     assert_eq!(failed_ram.rows, initial_ram.rows);
     drive(cx, window, |window, cx| window.press("cmd-,", cx));
     let failed_settings = settings_status(cx, window);
-    let save_failed = |notice: Option<&str>| notice.is_some_and(|text| text.contains("저장 실패"));
+    drive(cx, window, |window, _| {
+        assert_eq!(window.find("clear-spike-summaries").disabled(), Some(true));
+    });
+    let save_failed = |notice: Option<&str>| {
+        notice.is_some_and(|text| {
+            text.contains("저장 실패로") || text.contains("저장하지 못했습니다.")
+        })
+    };
     assert!(
         [
             failed_cpu.status.as_deref(),
@@ -217,7 +253,7 @@ fn recovery15_expiry_cleanup_status(cx: &mut TestAppContext) {
     assert!(
         settings
             .as_deref()
-            .is_some_and(|text| text.contains("기록 중지")),
+            .is_some_and(|text| text.contains("기록이 중지되었습니다.")),
         "settings must still show that recording is stopped: {settings:?}"
     );
 }

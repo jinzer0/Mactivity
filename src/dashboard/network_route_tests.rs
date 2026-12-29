@@ -2,9 +2,9 @@ use super::RouteFeedback;
 use crate::{
     dashboard::tests::{open, publish},
     dashboard_model::{DashboardSample, DashboardStream, ProducerFrame},
-    fixtures::{FixtureKind, FixtureStream},
+    fixtures::{FixtureKind, FixtureStep, FixtureStream},
 };
-use gpui_kit::{AppContext, Role, TestAppContext, test::TestWindowExt};
+use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
 use mactivity::{
     apps::{AppGroup, AppSnapshot, Usage},
     metrics::{Missing, Observation, Stamp},
@@ -16,7 +16,7 @@ use std::{
 };
 
 #[gpui_kit::test]
-fn app_network_shows_one_state_when_all_rates_are_unsupported(cx: &mut TestAppContext) {
+fn app_network_omits_unsupported_section_across_route_switch(cx: &mut TestAppContext) {
     let (handle, view, mut fixture, at) = open(cx);
     publish(cx, &view, &mut fixture, at);
     cx.update_window(handle, |_, window, cx| {
@@ -27,13 +27,49 @@ fn app_network_shows_one_state_when_all_rates_are_unsupported(cx: &mut TestAppCo
             0,
             "unsupported app rates must not repeat per app"
         );
-        let state = window.find("app-network-status");
-        assert!(state.visible());
-        assert_eq!(state.role(), Some(Role::Status));
-        assert_eq!(
-            window.find("network-default-interface").value(),
-            Some("fixture-en0")
+        assert!(
+            window.try_find("app-network-status").is_none(),
+            "uniformly unsupported app rates must not take up a section"
         );
+        assert!(window.try_find("app-network-rates").is_none());
+        let route = window.find("network-default-interface");
+        assert_eq!(route.value(), Some("fixture-en0"));
+        assert_eq!(route.label(), Some("USB Ethernet"));
+    })
+    .unwrap();
+
+    fixture.set_next(FixtureStep::NetworkRouteChanged);
+    publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let route = window.find("network-default-interface");
+        assert_eq!(route.value(), Some("fixture-en1"));
+        assert_eq!(route.label(), Some("Wi-Fi"));
+        assert!(window.find("network-route-highlight").visible());
+        assert_eq!(window.find_all("network-receive").len(), 1);
+        assert!(
+            window
+                .within("transfer-fixture-en1")
+                .find("network-receive")
+                .visible()
+        );
+        assert!(window.try_find("app-network-rates").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn app_network_retains_the_section_when_app_support_is_unknown(cx: &mut TestAppContext) {
+    let (handle, view, _, at) = open(cx);
+    let stamp = Stamp { at, epoch: 1 };
+    let frame = ProducerFrame::new(stamp).with_apps(Err(Missing::PermissionDenied));
+    let result = Arc::new(DashboardStream::default().present(frame));
+    cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(result, cx)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("cmd-6", cx);
+        assert!(window.find("app-network-rates").visible());
+        assert!(window.find_all("app-network-rate").is_empty());
     })
     .unwrap();
 }
@@ -86,6 +122,7 @@ fn app_network_keeps_rates_and_charts_when_support_is_mixed(cx: &mut TestAppCont
         skipped_denied: 0,
         skipped_stale: 0,
         skipped_unavailable: 0,
+        unreadable_pids: Vec::new(),
     };
     let result =
         Arc::new(DashboardStream::default().present(ProducerFrame::new(stamp).with_apps(Ok(apps))));
@@ -93,13 +130,18 @@ fn app_network_keeps_rates_and_charts_when_support_is_mixed(cx: &mut TestAppCont
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.press("cmd-6", cx);
-        assert!(window.try_find("app-network-status").is_none());
+        assert!(window.find("app-network-rates").visible());
         assert_eq!(window.find_all("app-network-rate").len(), 4);
         for (app, direction, label, expected) in [
-            ("Browser", "receive", "수신", "0.00 MB/s"),
-            ("Browser", "send", "송신", "— · 권한 없음"),
-            ("Editor", "receive", "수신", "— · 미지원"),
-            ("Editor", "send", "송신", "2.50 MB/s · 일부 측정: 권한 없음"),
+            ("Browser", "receive", "다운로드", "0.00 MB/s"),
+            ("Browser", "send", "업로드", "— · 권한 없음"),
+            ("Editor", "receive", "다운로드", "— · 미지원"),
+            (
+                "Editor",
+                "send",
+                "업로드",
+                "2.50 MB/s · 일부 측정: 권한 없음",
+            ),
         ] {
             let mut scope = window.within(format!("network-app:/Fixture/{app}.app"));
             let rate = scope.within(direction).find("app-network-rate");
@@ -127,6 +169,7 @@ fn snapshot(stamp: Stamp, route: Observation<String>) -> DashboardSample {
         network: NetworkSelection {
             default: route,
             detail: Vec::new(),
+            display_names: Default::default(),
         },
         transfers: Vec::new(),
         started: stamp,
@@ -137,6 +180,25 @@ fn snapshot(stamp: Stamp, route: Observation<String>) -> DashboardSample {
     DashboardStream::default()
         .present(ProducerFrame::new(stamp).with_system(Observation::Measured(native)))
         .unwrap()
+}
+
+#[gpui_kit::test]
+fn en0_without_display_metadata_does_not_claim_a_connection_type(cx: &mut TestAppContext) {
+    let (handle, view, _, at) = open(cx);
+    let sample = snapshot(Stamp { at, epoch: 1 }, Observation::Measured("en0".into()));
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.update_snapshot(Arc::new(Ok(sample)), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("cmd-6", cx);
+        let route = window.find("network-default-interface");
+        assert_eq!(route.label(), Some("기본 연결"));
+        assert_eq!(route.value(), Some("en0"));
+    })
+    .unwrap();
 }
 
 #[test]

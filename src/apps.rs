@@ -551,6 +551,22 @@ pub struct AppSnapshot {
     pub skipped_denied: usize,
     pub skipped_stale: usize,
     pub skipped_unavailable: usize,
+    /// One entry for each failed identity read in a complete PID enumeration.
+    /// Count-only inputs cannot establish absence for an unobserved process.
+    pub unreadable_pids: Vec<(i32, Missing)>,
+}
+
+impl AppSnapshot {
+    pub fn record_skip(&mut self, pid: i32, reason: Missing) {
+        self.unreadable_pids.push((pid, reason));
+        match reason {
+            Missing::PermissionDenied => self.skipped_denied += 1,
+            Missing::Stale => self.skipped_stale += 1,
+            Missing::Unavailable | Missing::Pending | Missing::Disabled | Missing::Unsupported => {
+                self.skipped_unavailable += 1
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -696,7 +712,15 @@ impl AppSampler {
         let tb = native::timebase();
         let mut rows = Vec::with_capacity(pids.len());
         let mut metadata = HashMap::new();
-        let (mut denied, mut stale, mut unavailable) = (0, 0, 0);
+        let mut snapshot = AppSnapshot {
+            stamp,
+            logical_cpus: cores,
+            groups: Vec::new(),
+            skipped_denied: 0,
+            skipped_stale: 0,
+            skipped_unavailable: 0,
+            unreadable_pids: Vec::new(),
+        };
         for pid in pids {
             if cancelled() {
                 *self = Self::default();
@@ -704,19 +728,11 @@ impl AppSampler {
             }
             match native::member(pid, stamp, tb, &mut metadata) {
                 Ok(row) => rows.push(row),
-                Err(Missing::PermissionDenied) => denied += 1,
-                Err(Missing::Stale) => stale += 1,
-                Err(_) => unavailable += 1,
+                Err(reason) => snapshot.record_skip(pid, reason),
             }
         }
-        Ok(AppSnapshot {
-            stamp,
-            logical_cpus: cores,
-            groups: self.groups(stamp, cores, rows),
-            skipped_denied: denied,
-            skipped_stale: stale,
-            skipped_unavailable: unavailable,
-        })
+        snapshot.groups = self.groups(stamp, cores, rows);
+        Ok(snapshot)
     }
     fn groups(
         &mut self,

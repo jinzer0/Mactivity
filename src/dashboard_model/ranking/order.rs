@@ -260,13 +260,39 @@ impl WindowState {
         if let Some(reason) = sample.apps_reason() {
             return ProcessSelection::Unavailable(reason);
         }
-        match self
+        if let Some(process) = self
             .selected_app(resource)
             .and_then(|owner| sample.app(owner))
             .and_then(|app| app.processes().iter().find(|p| p.id() == id))
         {
-            Some(process) => ProcessSelection::Live(process),
-            None => ProcessSelection::Exited(id),
+            return ProcessSelection::Live(process);
         }
+
+        // Loss of executable ownership can move the same instance to Unassigned.
+        // Never show its metrics under the old owner, or follow a reused PID.
+        if let Some(process) = sample
+            .apps()
+            .iter()
+            .flat_map(AppPresentation::processes)
+            .find(|p| p.id().pid == id.pid)
+        {
+            return if process.id() == id {
+                ProcessSelection::Unavailable(process.path_error().unwrap_or(Missing::Unavailable))
+            } else {
+                ProcessSelection::Exited(id)
+            };
+        }
+        if let Some(&(_, reason)) = sample
+            .unreadable_pids
+            .iter()
+            .find(|(pid, _)| *pid == id.pid)
+        {
+            return ProcessSelection::Unavailable(reason);
+        }
+        // Only a fully accounted enumeration can prove this PID was absent.
+        if sample.unreadable_pids.len() != sample.skipped().iter().sum::<usize>() {
+            return ProcessSelection::Unavailable(Missing::Unavailable);
+        }
+        ProcessSelection::Exited(id)
     }
 }

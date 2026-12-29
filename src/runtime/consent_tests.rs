@@ -110,7 +110,7 @@ fn diagnosis_consent_matrix(cx: &mut TestAppContext) {
         panic!("expected one alert, got {sent:?}");
     };
     assert_eq!(title, "CPU 사용률 높음");
-    assert_eq!(body, "지속 시간: 30초");
+    assert_eq!(body, "30초 동안 높게 유지되었습니다.");
     assert!(
         !summaries_path.exists(),
         "alert consent must not create a disk summary"
@@ -135,6 +135,9 @@ fn diagnosis_consent_matrix(cx: &mut TestAppContext) {
     });
     click_setting(cx, window, "record-spikes");
     wait();
+    drive(cx, window, |window, _| {
+        assert_eq!(window.find("clear-spike-summaries").disabled(), Some(true));
+    });
     samples.publish(11, false, &publish);
     let second = samples.publish(31, true, &publish).unwrap();
     cx.run_until_parked();
@@ -170,6 +173,22 @@ fn diagnosis_consent_matrix(cx: &mut TestAppContext) {
         window.press("cmd-,", cx);
     });
     exercise_erasure(cx, window, (&session, &summaries_path), wait);
+    let end = mactivity::metrics::Stamp {
+        at: samples.base + Duration::from_secs(samples.next),
+        epoch: 0,
+    };
+    let query = crate::live::query::HistoryQuery {
+        resource: crate::dashboard_model::Resource::Cpu,
+        end,
+        span: Duration::from_secs(120),
+        pixels: 300,
+        target: crate::live::query::Target::Sample(second),
+    };
+    let (history, accept) = session.project_history_for_test(query, end.at).unwrap();
+    assert!(matches!(
+        accept(history, end.at).unwrap().selection,
+        crate::live::query::Selection::Found { sample, .. } if sample.key() == second
+    ));
     cx.executor().advance_clock(Duration::from_secs(301));
     samples.base += Duration::from_secs(301);
     samples.publish(11, false, &publish);
@@ -212,7 +231,7 @@ fn diagnosis_consent_matrix(cx: &mut TestAppContext) {
     drive(cx, window, |window, _| {
         let status = window.find("alert-status");
         let label = status.label().unwrap();
-        assert!(label.contains("권한 없음"));
+        assert!(label.contains("알림 권한이 없습니다."));
         assert!(label.contains("시스템 설정 → 알림"));
     });
     assert_eq!(

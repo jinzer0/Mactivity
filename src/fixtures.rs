@@ -175,6 +175,7 @@ pub enum FixtureStep {
     Steady,
     RankCrossover,
     DeniedHelper,
+    UnreadableHelper,
     Gap,
     ExitAndReuse,
     Rings(Option<u8>),
@@ -487,6 +488,7 @@ impl FixtureStream {
         let volumes = vec![
             Volume {
                 id: VolumeId(1),
+                display_name: None,
                 container: 1,
                 mounted: true,
                 startup_data: true,
@@ -495,6 +497,7 @@ impl FixtureStream {
             },
             Volume {
                 id: VolumeId(2),
+                display_name: Some("작업용 SSD".into()),
                 container: 1,
                 mounted: true,
                 startup_data: false,
@@ -502,17 +505,20 @@ impl FixtureStream {
                 available_bytes: 600_000_000_000,
             },
         ];
-        let interface = match self.step {
-            FixtureStep::NetworkRouteChanged => "fixture-en1",
-            _ => "fixture-en0",
+        let (interface, display_name) = match self.step {
+            FixtureStep::NetworkRouteChanged => ("fixture-en1", "Wi-Fi"),
+            _ => ("fixture-en0", "USB Ethernet"),
         };
-        let network = select_network(&[Interface {
+        let mut network = select_network(&[Interface {
             id: interface.into(),
             kind: InterfaceKind::Physical,
             active: true,
             default_route: true,
             underlying: None,
         }]);
+        network
+            .display_names
+            .insert(interface.into(), display_name.into());
         let elapsed = self
             .origin
             .filter(|origin| origin.epoch == stamp.epoch)
@@ -575,6 +581,7 @@ impl FixtureStream {
             FixtureStep::Steady
             | FixtureStep::RankCrossover
             | FixtureStep::DeniedHelper
+            | FixtureStep::UnreadableHelper
             | FixtureStep::Gap
             | FixtureStep::ExitAndReuse
             | FixtureStep::MissingConsumption
@@ -648,6 +655,7 @@ impl FixtureStream {
             skipped_denied: 0,
             skipped_stale: 0,
             skipped_unavailable: 0,
+            unreadable_pids: Vec::new(),
         };
         match self.kind {
             FixtureKind::Cpu40 => {}
@@ -724,6 +732,15 @@ impl FixtureStream {
                     reason: Missing::PermissionDenied,
                 };
                 apps.skipped_denied = 1;
+            }
+            FixtureStep::UnreadableHelper => {
+                let group = &mut apps.groups[0];
+                let pid = group.members.remove(1).id.pid;
+                group.usage.cpu.value = Observation::Partial {
+                    subtotal: 20.0,
+                    reason: Missing::PermissionDenied,
+                };
+                apps.record_skip(pid, Missing::PermissionDenied);
             }
             FixtureStep::ExitAndReuse => {
                 let child = &mut apps.groups[0].members[1];

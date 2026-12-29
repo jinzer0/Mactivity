@@ -117,6 +117,7 @@ mod tests {
             skipped_denied: 0,
             skipped_stale: 0,
             skipped_unavailable: 0,
+            unreadable_pids: Vec::new(),
         };
         let at = |secs, epoch| Stamp {
             at: stamp.at + Duration::from_secs(secs),

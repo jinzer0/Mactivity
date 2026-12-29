@@ -75,14 +75,21 @@ impl DashboardView {
                 ]
                 .into_iter()
                 .zip(&history.ranges)
+                .filter(|((range, _, _), _)| inspection.is_some() || *range == HISTORY_SPAN)
                 .map(|((range, id, label), focus)| {
                     let opener = focus.clone();
+                    let selected = inspection.is_some() && span == range;
+                    let label = if inspection.is_none() {
+                        "15분 기록 보기"
+                    } else {
+                        label
+                    };
                     Button::new(id)
                         .outline()
                         .xsmall()
-                        .selected(span == range)
+                        .selected(selected)
                         .label(label)
-                        .accessibility_label(if span == range {
+                        .accessibility_label(if selected {
                             format!("{label} · 선택됨")
                         } else {
                             label.into()
@@ -90,18 +97,16 @@ impl DashboardView {
                         .disabled(disabled)
                         .track_focus(focus)
                         .on_click(cx.listener(move |this, _, win, cx| {
-                            if range != SHORT || this.history.is_open() {
-                                this.open_history(
-                                    Entry {
-                                        span: range,
-                                        target: Target::Last,
-                                        painted_end: None,
-                                        opener: opener.clone(),
-                                    },
-                                    win,
-                                    cx,
-                                );
-                            }
+                            this.open_history(
+                                Entry {
+                                    span: range,
+                                    target: Target::Last,
+                                    painted_end: None,
+                                    opener: opener.clone(),
+                                },
+                                win,
+                                cx,
+                            );
                         }))
                 }),
             )
@@ -112,7 +117,7 @@ impl DashboardView {
                     .label(if inspection.is_some() {
                         "마지막 시점"
                     } else {
-                        "기록 보기"
+                        "60초 기록 보기"
                     })
                     .disabled(disabled)
                     .track_focus(&history.toggle)
@@ -135,7 +140,7 @@ impl DashboardView {
                     Button::new("history-live")
                         .outline()
                         .xsmall()
-                        .label("현재로")
+                        .label("실시간으로 돌아가기")
                         .disabled(disabled)
                         .on_click(cx.listener(|this, _, win, cx| this.exit_history(win, cx))),
                 )
@@ -220,6 +225,7 @@ impl DashboardView {
 
         let graph = v_flex()
             .id("system-history")
+            .min_w_0()
             .key_context(KEY_CONTEXT)
             .on_action(cx.listener(|this, _: &ExitHistory, win, cx| this.exit_history(win, cx)))
             .on_action(
@@ -235,16 +241,24 @@ impl DashboardView {
                 cx.listener(|this, _: &NextSample, win, cx| this.history_step(true, win, cx)),
             )
             .gap_2()
-            .child(heading(mode))
+            .child(heading(if frozen {
+                mode
+            } else {
+                "실시간 사용량 · 최근 60초"
+            }))
             .child(toolbar)
             .child(plot)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .when(!frozen, |d| d.child(hint(m, format!("{range} 전"))))
-                    .child(hint(m, "0–100%"))
-                    .when(!frozen, |d| d.child(hint(m, "현재"))),
-            )
+            .when(!frozen, |d| {
+                d.child(
+                    h_flex()
+                        .justify_between()
+                        .flex_wrap()
+                        .child(hint(m, "60초 전"))
+                        .child(hint(m, "0–100%"))
+                        .child(hint(m, "현재")),
+                )
+            })
+            .children(inspection.map(|i| summary::FrozenTimeAxis::new(i, m, sample.is_some())))
             .children(inspection.map(|i| self.history_summary(i, m, cx)));
         Some(self.history_with_spikes(graph, resource, m, cx))
     }

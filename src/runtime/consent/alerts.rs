@@ -87,12 +87,12 @@ impl AlertDelivery {
         failed: bool,
     ) -> &'static str {
         if failed {
-            return "저장 실패 · 다시 시도";
+            return "알림 설정을 저장하지 못했습니다. 다시 시도하세요.";
         }
         if let Some(error) = platform.alert_error() {
             return match error {
-                PlatformError::NotAppBundle => "설치한 앱에서 사용 가능",
-                _ => "알림 사용 불가 · 앱 다시 열기",
+                PlatformError::NotAppBundle => "설치한 Mactivity 앱에서 알림을 켜세요.",
+                _ => "알림을 사용할 수 없습니다. 앱을 다시 여세요.",
             };
         }
         if self
@@ -100,17 +100,19 @@ impl AlertDelivery {
             .as_ref()
             .is_some_and(|pending| !matches!(pending.check, AuthorizationCheck::Recover))
         {
-            return "알림 권한 확인 중";
+            return "알림 권한을 확인하고 있습니다.";
         }
         match (self.authorization, enabled) {
             (Some(Ok(Authorization::Denied)) | Some(Err(PlatformError::Denied)), _) => {
-                "권한 없음 · 시스템 설정 → 알림에서 허용"
+                "알림 권한이 없습니다. 시스템 설정 → 알림에서 Mactivity를 허용하세요."
             }
-            (Some(Err(_)), _) => "권한 확인 실패 · 설정 다시 열기",
-            (_, true) if self.send_failed => "알림을 보내지 못했습니다.",
+            (Some(Err(_)), _) => "알림 권한을 확인하지 못했습니다. 설정을 다시 여세요.",
+            (_, true) if self.send_failed => {
+                "알림을 보내지 못했습니다. 시스템 설정 → 알림에서 Mactivity의 알림을 확인하세요."
+            }
             (Some(Ok(Authorization::Authorized | Authorization::Provisional)), true) => "",
             (None | Some(Ok(Authorization::NotDetermined)), true) => {
-                "권한 요청: 알림을 껐다 다시 켜기"
+                "알림 권한을 요청하려면 알림을 껐다 다시 켜세요."
             }
             (_, false) => "",
         }

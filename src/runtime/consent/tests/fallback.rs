@@ -100,7 +100,11 @@ fn unreadable_settings_require_reopening_instead_of_retry(cx: &mut TestAppContex
         assert_eq!(window.find("notify-sustained").disabled(), Some(true));
         let notice = window.find("record-status");
         assert!(notice.visible());
-        assert!(notice.label().is_some_and(|s| s.contains("앱 다시 열기")));
+        assert!(
+            notice
+                .label()
+                .is_some_and(|s| s.contains("앱을 다시 여세요."))
+        );
     });
     cx.update(MonitorSession::request_quit);
     assert_eq!(fs::read(&settings).unwrap(), before);
@@ -136,7 +140,7 @@ fn recovery7_unreadable_settings_spike_status(cx: &mut TestAppContext) {
     assert!(
         statuses.iter().all(|(_, label)| label
             .as_deref()
-            .is_some_and(|text| text.contains("앱 다시 열기") && !text.contains("저장 실패"))),
+            .is_some_and(|text| text.contains("앱을 다시 여세요.") && !text.contains("저장 실패"))),
         "summary must distinguish unreadable settings: {statuses:?}"
     );
 }
@@ -243,7 +247,7 @@ fn recovery3_opt_out_reports_lost_fields(cx: &mut TestAppContext) {
                 status.visible()
                     && status
                         .label()
-                        .is_some_and(|label| label.contains("저장 실패"))
+                        .is_some_and(|label| label.contains("저장하지 못했습니다."))
             }),
             "alert-status must report the lost notification setting"
         );
