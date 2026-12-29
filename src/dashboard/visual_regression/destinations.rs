@@ -120,13 +120,13 @@ impl Destination {
             win.render_frame(cx);
             win.press(key, cx);
             match self {
-                Cpu | Gpu | Ram => {
+                Cpu | Ram => {
                     win.click("app-row:/Fixture/Browser.app", cx);
                     win.click("process-101-1", cx);
                 }
                 Storage => win.click("storage-app:/Fixture/Browser.app", cx),
                 Past => win.click("history-chart", cx),
-                Battery | Network | Settings => {}
+                Gpu | Battery | Network | Settings => {}
             }
         })
         .expect("navigate dashboard");
@@ -143,13 +143,13 @@ impl Destination {
             win.try_find("interval-settings").is_some(),
             matches!(self, Settings)
         );
-        if matches!(self, Cpu | Gpu | Ram) {
+        if matches!(self, Cpu | Ram) {
             let inspector = win.find("process-inspector");
             assert_eq!(inspector.label(), Some("Browser"));
             assert!(inspector.bounds().bottom() <= win.viewport_size().height);
             assert!(win.find("selected-process").visible());
             reading(win, "app-total-cpu", "24%");
-            reading(win, "app-total-memory", "1000 MB");
+            reading(win, "app-total-memory", "1 GB");
         }
         match self {
             Cpu => {
@@ -159,7 +159,8 @@ impl Destination {
             }
             Gpu => {
                 reading(win, "gpu-device-usage", "25%");
-                assert!(win.find("gpu-app-unsupported").visible());
+                assert!(win.try_find("app-search").is_none());
+                assert!(win.try_find("process-inspector").is_none());
             }
             Ram => {
                 reading(win, "ram-capacity-percent", "50%");
@@ -174,7 +175,7 @@ impl Destination {
                 reading(win, "network-default-interface", "fixture-en0");
                 reading(win, "network-receive", "2.00 MB/s");
                 reading(win, "network-send", "0.50 MB/s");
-                assert!(win.find("app-network-status").visible());
+                assert!(win.try_find("app-network-rates").is_none());
             }
             Storage => {
                 reading(win, "physical-read-7", "2.00 MB/s");
@@ -198,7 +199,7 @@ impl Destination {
                 assert_eq!(win.find("login-at-startup").checked(), Some(false));
                 assert_eq!(win.find("notify-sustained").checked(), Some(false));
                 assert_eq!(win.find("record-spikes").checked(), Some(true));
-                assert!(win.find("clear-spike-summaries").visible());
+                assert_eq!(win.find("clear-spike-summaries").disabled(), Some(true));
             }
         }
     }

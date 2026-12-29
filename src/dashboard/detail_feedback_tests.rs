@@ -75,16 +75,30 @@ impl Inspector {
         self.publish(cx, sample);
     }
 
-    fn no_apps(&mut self, cx: &mut TestAppContext) {
+    fn mixed_gpu(&mut self, cx: &mut TestAppContext) {
         let stamp = self.stamp();
-        let apps = AppSnapshot {
+        self.publish(
+            cx,
+            DashboardStream::default().present(
+                ProducerFrame::new(stamp).with_apps(Ok(super::super::tests::mixed_gpu_apps(stamp))),
+            ),
+        );
+    }
+
+    fn empty_sweep(&mut self, cx: &mut TestAppContext, denied_pid: Option<i32>) {
+        let stamp = self.stamp();
+        let mut apps = AppSnapshot {
             stamp,
             logical_cpus: Ok(8),
             groups: Vec::new(),
             skipped_denied: 0,
             skipped_stale: 0,
             skipped_unavailable: 0,
+            unreadable_pids: Vec::new(),
         };
+        if let Some(pid) = denied_pid {
+            apps.record_skip(pid, mactivity::metrics::Missing::PermissionDenied);
+        }
         self.publish(
             cx,
             DashboardStream::default().present(ProducerFrame::new(stamp).with_apps(Ok(apps))),
@@ -107,9 +121,15 @@ impl Inspector {
 #[gpui_kit::test]
 fn only_the_fresh_process_identity_flashes_on_each_resource(cx: &mut TestAppContext) {
     let mut inspector = Inspector::open(cx);
-    inspector.step(cx, FixtureStep::Steady);
-
     for tab in ["cmd-2", "cmd-3", "cmd-4"] {
+        let publish = |inspector: &mut Inspector, cx: &mut TestAppContext| {
+            if tab == "cmd-3" {
+                inspector.mixed_gpu(cx);
+            } else {
+                inspector.step(cx, FixtureStep::Steady);
+            }
+        };
+        publish(&mut inspector, cx);
         let row_bounds = inspector.draw(cx, |window, cx| {
             window.press(tab, cx);
             window.click(BROWSER, cx);
@@ -124,7 +144,7 @@ fn only_the_fresh_process_identity_flashes_on_each_resource(cx: &mut TestAppCont
             window.find(PROCESS).bounds()
         });
         cx.executor().advance_clock(Duration::from_millis(100));
-        inspector.step(cx, FixtureStep::Steady);
+        publish(&mut inspector, cx);
         inspector.draw(cx, |window, cx| window.click(PROCESS, cx));
 
         cx.executor().advance_clock(Duration::from_millis(100));
@@ -134,6 +154,50 @@ fn only_the_fresh_process_identity_flashes_on_each_resource(cx: &mut TestAppCont
             assert_eq!(window.find(PROCESS).bounds(), row_bounds);
         });
     }
+}
+
+#[gpui_kit::test]
+fn unreadable_selected_process_recovers_and_unrelated_skips_do_not_mask_exit(
+    cx: &mut TestAppContext,
+) {
+    let mut inspector = Inspector::open(cx);
+    inspector.step(cx, FixtureStep::Steady);
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-2", cx);
+        window.click(BROWSER, cx);
+        window.click(PROCESS, cx);
+        let selected = window.find("selected-process");
+        assert!(selected.label().unwrap().contains("4%"));
+    });
+
+    inspector.empty_sweep(cx, Some(102));
+    inspector.draw(cx, |window, _| {
+        let status = window.find("selected-process");
+        assert!(status.visible());
+        assert_eq!(status.label(), Some("PID 102 · — · 권한 없음"));
+        assert!(window.try_find(PROCESS).is_none());
+        assert_eq!(
+            window.find("app-processes-unreadable").label(),
+            Some("일부 프로세스를 읽지 못했습니다")
+        );
+    });
+
+    inspector.step(cx, FixtureStep::Steady);
+    inspector.draw(cx, |window, _| {
+        assert_eq!(window.find(PROCESS).selected(), Some(true));
+        assert_eq!(window.find("process-101-1").selected(), Some(false));
+        assert!(window.try_find("app-processes-unreadable").is_none());
+        let selected = window.find("selected-process");
+        assert!(selected.label().unwrap().contains("4%"));
+    });
+
+    inspector.empty_sweep(cx, Some(999));
+    inspector.draw(cx, |window, _| {
+        assert_eq!(
+            window.find("selected-process").label(),
+            Some("PID 102 · 종료됨")
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -188,6 +252,7 @@ fn unavailable_and_pid_reuse_show_immediately_but_only_flash_on_entry(cx: &mut T
             ScrollDelta::Pixels(point(px(0.), px(-1000.))),
             cx,
         );
+        assert_eq!(window.find("process-102-2").selected(), Some(false));
         window.click("process-102-2", cx);
         assert!(window.find(IDENTITY_CUE).visible());
         assert!(
@@ -216,7 +281,7 @@ fn hidden_and_reduced_motion_updates_do_not_replay_detail_cues(cx: &mut TestAppC
         assert!(window.find(APP_CUE).visible());
     });
     cx.simulate_window_visibility_change(inspector.window, WindowVisibility::Hidden);
-    inspector.no_apps(cx);
+    inspector.empty_sweep(cx, None);
     cx.simulate_window_visibility_change(inspector.window, WindowVisibility::Visible);
     inspector.draw(cx, |window, _| {
         assert!(window.find("selected-app-missing").visible());
@@ -242,7 +307,7 @@ fn missing_app_message_does_not_replay_when_a_tab_is_reopened(cx: &mut TestAppCo
         window.press("cmd-1", cx);
     });
 
-    inspector.no_apps(cx);
+    inspector.empty_sweep(cx, None);
     inspector.draw(cx, |window, cx| {
         window.press("cmd-4", cx);
         assert!(window.find("selected-app-missing").visible());
@@ -250,13 +315,13 @@ fn missing_app_message_does_not_replay_when_a_tab_is_reopened(cx: &mut TestAppCo
     });
 
     inspector.step(cx, FixtureStep::Steady);
-    inspector.no_apps(cx);
+    inspector.empty_sweep(cx, None);
     inspector.draw(cx, |window, _| {
         assert!(window.find("selected-app-missing").visible());
         assert!(window.find(APP_MISSING_CUE).visible());
     });
     cx.executor().advance_clock(Duration::from_millis(100));
-    inspector.no_apps(cx);
+    inspector.empty_sweep(cx, None);
     cx.executor().advance_clock(Duration::from_millis(100));
     inspector.draw(cx, |window, _| {
         assert!(window.find("selected-app-missing").visible());

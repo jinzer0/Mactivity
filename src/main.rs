@@ -291,7 +291,7 @@ fn menus(updates_available: bool, monitor_commands: bool) -> Vec<Menu> {
 #[cfg(debug_assertions)]
 fn bind_fixture_keys(cx: &mut App, session: live::LiveSession) {
     use fixtures::FixtureStep;
-    const STEPS: [FixtureStep; 17] = [
+    const STEPS: [FixtureStep; 18] = [
         FixtureStep::Steady,
         FixtureStep::RankCrossover,
         FixtureStep::DeniedHelper,
@@ -308,6 +308,7 @@ fn bind_fixture_keys(cx: &mut App, session: live::LiveSession) {
         FixtureStep::Rings(Some(85)),
         FixtureStep::Rings(Some(100)),
         FixtureStep::Rings(None),
+        FixtureStep::UnreadableHelper,
         FixtureStep::NetworkRouteChanged,
     ];
     cx.bind_keys([
@@ -1094,8 +1095,10 @@ mod tests {
             window.render_frame(cx);
             assert_interval(window, 1000);
             assert!(window.find("cpu-ring").label().unwrap().contains("40%"));
+            window.press("cmd-,", cx);
             window.click("advanced-sensors", cx);
             assert_eq!(window.find("advanced-sensors").checked(), Some(true));
+            window.press("escape", cx);
             window.press("cmd-2", cx);
             window.press("cmd-f", cx);
             assert_eq!(window.find("app-search").focused(), Some(true));
@@ -1118,10 +1121,10 @@ mod tests {
             .update_window(second, |_, window, cx| {
                 window.render_frame(cx);
                 assert_interval(window, 300);
-                assert_eq!(window.find("advanced-sensors").checked(), Some(false));
                 assert!(window.find("sample-status").visible());
                 assert!(window.find("cpu-ring").label().unwrap().contains("—"));
                 window.press("cmd-,", cx);
+                assert_eq!(window.find("advanced-sensors").checked(), Some(false));
                 for _ in 0..8 {
                     if window.find("interval-1000").focused() == Some(true) {
                         break;

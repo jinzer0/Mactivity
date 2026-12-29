@@ -1,4 +1,4 @@
-use super::{Metrics, SettingsEvent, SettingsHandler, heading, hint};
+use super::{Metrics, SettingsControls, SettingsEvent, SettingsHandler, heading, hint};
 use gpui_kit::component::{Disableable, Sizable, button::Button, switch::Switch, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -25,6 +25,7 @@ pub(crate) struct ConsentSettings {
     alert_retry: bool,
     record: Option<bool>,
     record_feedback: &'static str,
+    can_clear: bool,
     simulated: bool,
     simulated_alert: bool,
 }
@@ -44,6 +45,7 @@ impl ConsentSettings {
             alert_retry: false,
             record,
             record_feedback: "",
+            can_clear: false,
             simulated: false,
             simulated_alert: false,
         }
@@ -61,8 +63,13 @@ impl ConsentSettings {
         self
     }
 
-    pub(crate) const fn with_record_feedback(mut self, feedback: &'static str) -> Self {
+    pub(crate) const fn with_record_status(
+        mut self,
+        feedback: &'static str,
+        can_clear: bool,
+    ) -> Self {
         self.record_feedback = feedback;
+        self.can_clear = can_clear;
         self
     }
 
@@ -78,16 +85,17 @@ impl ConsentSettings {
         self
     }
 
-    pub(super) fn render(self, m: Metrics, on_event: Option<&SettingsHandler>) -> Div {
+    pub(super) fn render(self, m: Metrics, controls: Option<&SettingsControls>) -> Div {
         let panel = v_flex()
             .gap_3()
             .p_3()
             .rounded(m.radius)
             .bg(m.surface)
             .child(heading("로그인, 알림 및 기록"));
-        let Some(on_event) = on_event else {
-            return panel.child(hint(m, "로그인 시 열기 · 부하 알림 · 급등 요약"));
+        let Some(controls) = controls else {
+            return panel.child(hint(m, "로그인 시 열기 · 사용량 알림 · 높은 사용량 기록"));
         };
+        let on_event = &controls.on_event;
         let login_state = match self.login {
             Ok(LoginStatus::Disabled | LoginStatus::Enabled) => "",
             Ok(LoginStatus::RequiresApproval) => "시스템 설정 → 로그인 항목에서 허용하세요.",
@@ -101,6 +109,7 @@ impl ConsentSettings {
         let on_retry = on_event.clone();
         let on_record = on_event.clone();
         let on_clear = on_event.clone();
+        let clear = controls.clear.clone();
         panel
             .when(self.simulated, |d| {
                 d.child(notice(
@@ -147,7 +156,7 @@ impl ConsentSettings {
                     .child(
                         Switch::new("notify-sustained")
                             .small()
-                            .label("지속 부하 알림")
+                            .label("사용량이 계속 높을 때 알림")
                             .checked(self.notify)
                             .disabled(!self.alert_available && !self.notify)
                             .on_change(move |v, window, cx| {
@@ -184,7 +193,7 @@ impl ConsentSettings {
                     .child(
                         Switch::new("record-spikes")
                             .small()
-                            .label("최근 24시간 급등 요약 저장")
+                            .label("높은 사용량 기록 저장")
                             .checked(self.record == Some(true))
                             .disabled(self.record.is_none())
                             .on_change(move |v, window, cx| {
@@ -195,7 +204,10 @@ impl ConsentSettings {
                                 )
                             }),
                     )
-                    .child(hint(m, "저장을 끄면 저장된 요약이 삭제됩니다."))
+                    .child(hint(
+                        m,
+                        "이 Mac에만 24시간 저장합니다. 저장을 끄면 저장된 기록이 삭제됩니다.",
+                    ))
                     .when(!self.record_feedback.is_empty(), |d| {
                         d.child(notice(m, "record-status", self.record_feedback))
                     })
@@ -203,10 +215,11 @@ impl ConsentSettings {
                         Button::new("clear-spike-summaries")
                             .outline()
                             .small()
-                            .label("저장된 요약 삭제")
-                            .disabled(self.record.is_none())
+                            .label("저장된 기록 삭제…")
+                            .track_focus(&clear.trigger)
+                            .disabled(!self.can_clear)
                             .on_click(move |_, window, cx| {
-                                on_clear(&SettingsEvent::Consent(ConsentChange::Clear), window, cx)
+                                clear.open(on_clear.clone(), window, cx);
                             }),
                     ),
             )

@@ -80,7 +80,7 @@ fn recovery10_permission_regrant(cx: &mut TestAppContext) {
             window
                 .find("alert-status")
                 .label()
-                .is_some_and(|label| label.contains("권한 없음")),
+                .is_some_and(|label| label.contains("알림 권한이 없습니다.")),
             "the app must detect the revoked permission"
         );
     });

@@ -23,7 +23,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
     apps::Owner,
-    metrics::{Missing, Observation, ProcessId},
+    metrics::{Missing, Observation, ProcessId, Unit},
+    system::SensorScope,
 };
 use std::time::{Duration, Instant};
 
@@ -32,11 +33,31 @@ const DETAIL_TINT: Duration = Duration::from_millis(180);
 // Give both panes room for names and values after the navigation rail and page insets.
 const DETAIL_PANE_BASIS: Rems = Rems(20.);
 
+pub(super) fn app_browsing_supported(resource: Resource, sample: &DashboardSample) -> bool {
+    resource != Resource::Gpu
+        || sample.apps_reason().is_some()
+        || sample.apps().is_empty()
+        || sample.apps().iter().any(|app| {
+            app.activity().usage().gpu.value != Observation::Missing(mactivity::apps::APP_GPU)
+        })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcessIssue {
     Exited(ProcessId),
     Unavailable,
 }
+
+// Button::selected paints the row but does not expose its selection to accessibility.
+struct ProcessButton<'a>(&'a mut Button);
+
+impl InteractiveElement for ProcessButton<'_> {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.0.interactivity()
+    }
+}
+
+impl StatefulInteractiveElement for ProcessButton<'_> {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailCue {
@@ -218,6 +239,22 @@ impl DashboardView {
                 .child(measured_fact(m, id, label, text))
                 .children(history);
         }
+        let temperature_off = r == Resource::Cpu
+            && !self.advanced
+            && sample.is_some_and(|sample| match sample.system() {
+                Observation::Measured(native)
+                | Observation::Partial {
+                    subtotal: native, ..
+                } => native.system.sensors.iter().any(|reading| {
+                    reading.unit == Unit::Celsius
+                        && matches!(
+                            reading.scope,
+                            SensorScope::Cpu | SensorScope::Core(_) | SensorScope::Group(_)
+                        )
+                        && reading.value == Observation::Missing(Missing::Disabled)
+                }),
+                Observation::Missing(_) => false,
+            });
         let summary = v_flex()
             .p_2()
             .gap_2()
@@ -230,6 +267,13 @@ impl DashboardView {
                 false,
                 m.without_trace(history.is_some()),
             ))
+            .when(temperature_off, |d| {
+                d.child(self.sensor_settings_route(
+                    m,
+                    "CPU 온도를 측정하려면 추가 측정을 켜세요.",
+                    cx,
+                ))
+            })
             .children(history)
             .when(r == Resource::Cpu, |d| d.child(self.cores(sample, m, cx)));
         let Some(sample) = sample else {
@@ -238,6 +282,9 @@ impl DashboardView {
                 .child(summary)
                 .child(section(m, "앱별 사용량").child(hint(m, missing(Missing::Pending))));
         };
+        if !app_browsing_supported(r, sample) {
+            return summary;
+        }
         let query = self.search_for(r).read(cx).value();
         let rows = self.state.rows(r, sample, &query);
         let selected = self.state.selected_app(r);
@@ -246,11 +293,6 @@ impl DashboardView {
             .allows_motion(cx)
             .then(|| cx.background_executor().now());
         let cue = self.detail_feedback.at(r, motion_time);
-        let gpu_apps_unsupported = r == Resource::Gpu
-            && sample.apps_reason().is_none()
-            && sample.apps().iter().all(|app| {
-                app.activity().usage().gpu.value == Observation::Missing(mactivity::apps::APP_GPU)
-            });
         let list_title = if r == Resource::Gpu {
             "앱과 프로세스"
         } else {
@@ -271,16 +313,6 @@ impl DashboardView {
                     .child(heading(list_title))
                     .when(r != Resource::Gpu, |d| d.child(self.app_sort(r, cx))),
             )
-            .when(gpu_apps_unsupported, |d| {
-                let status = "앱별 GPU 사용량 미지원";
-                d.child(
-                    hint(m, status)
-                        .id("gpu-app-unsupported")
-                        .role(Role::Label)
-                        .aria_label(status)
-                        .test_support(),
-                )
-            })
             .child(
                 Input::new(self.search_for(r))
                     .id("app-search")
@@ -291,7 +323,14 @@ impl DashboardView {
                     .prefix(Icon::new(IconName::Search).size_4()),
             )
             .when(has_skipped_processes, |d| {
-                d.child(hint(m, "일부 프로세스 누락"))
+                const SKIP: &str = "일부 프로세스를 읽지 못했습니다";
+                d.child(
+                    hint(m, SKIP)
+                        .id("app-processes-unreadable")
+                        .role(Role::Status)
+                        .aria_label(SKIP)
+                        .test_support(),
+                )
             })
             .when(rows.is_empty(), |d| {
                 d.child(hint(
@@ -340,14 +379,10 @@ impl DashboardView {
                         let is_selected = selected == Some(&owner);
                         let pinned = r != Resource::Gpu && self.state.is_pinned(&owner);
                         let value = activity_metric(activity, r, sample);
-                        let mut label = app.name().to_owned();
-                        if let Some(value) = &value {
-                            label.push_str(&format!(" · {value}"));
-                        } else {
-                            label.push_str(&format!(" · {}", missing(mactivity::apps::APP_GPU)));
-                        }
+                        let name = owner_label(&owner, app.name());
+                        let mut label = format!("{name} · {value}");
                         if pinned {
-                            label.push_str(" · 관심 앱");
+                            label.push_str(" · 맨 위에 고정됨");
                         }
                         let button = Button::new(app_id(&owner))
                             .ghost()
@@ -364,8 +399,8 @@ impl DashboardView {
                                     .w_full()
                                     .min_w_0()
                                     .gap_1()
-                                    .child(row_heading(m, app.name(), value))
-                                    .when(pinned, |d| d.child(hint(m, "관심 앱")))
+                                    .child(row_heading(m, name, value))
+                                    .when(pinned, |d| d.child(hint(m, "맨 위에 고정됨")))
                                     .when(r != Resource::Gpu, |d| {
                                         let value = activity.percent(r);
                                         if !is_selected {
@@ -384,7 +419,9 @@ impl DashboardView {
                         Some(button)
                     })),
             );
-        let inspector_label = app.map_or("프로세스 상세", |a| a.name()).to_owned();
+        let inspector_label = app
+            .map_or("프로세스 상세", |a| owner_label(a.owner(), a.name()))
+            .to_owned();
         let title = tinted(
             heading(inspector_label.clone()).truncate(),
             m.trace(Resource::Cpu),
@@ -455,26 +492,25 @@ impl DashboardView {
                         let id = process.id();
                         let name = process.name();
                         let value = activity_metric(process.activity(), r, sample);
-                        Button::new(format!("process-{}-{}", id.pid, id.start_unix_micros))
+                        let selected = self.state.selected_process(r) == Some(id);
+                        let row_id = format!("process-{}-{}", id.pid, id.start_unix_micros);
+                        let mut button = Button::new(row_id)
                             .ghost()
                             .h_auto()
                             .w_full()
                             .min_w_0()
                             .px_2()
                             .py_1()
-                            .selected(self.state.selected_process(r) == Some(id))
+                            .selected(selected)
                             .accessibility_label(format!("{name} · PID {}", id.pid))
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(row_heading(m, name, value))
-                                    .child(hint(m, format!("PID {}", id.pid))),
-                            )
+                            .child(row_heading(m, name, value).w_full())
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select_detail_process(r, id, window, cx);
-                            }))
+                            }));
+                        if r != Resource::Gpu {
+                            ProcessButton(&mut button).aria_selected(selected);
+                        }
+                        button
                     })),
             );
         } else {
@@ -499,9 +535,7 @@ impl DashboardView {
                 ProcessSelection::Live(p) => {
                     let identity = format!("{} · PID {}", p.name(), p.id().pid);
                     let value = activity_metric(p.activity(), r, sample);
-                    let label = value
-                        .as_ref()
-                        .map_or_else(|| identity.clone(), |value| format!("{identity} · {value}"));
+                    let label = format!("{identity} · {value}");
                     Some(process_status(
                         label,
                         section(m, "선택한 프로세스")
@@ -522,15 +556,18 @@ impl DashboardView {
                         DetailCue::ProcessStatus(ProcessIssue::Exited(id)),
                     ),
                 )),
-                ProcessSelection::Unavailable(reason) => Some(process_status(
-                    format!("선택한 프로세스 · {}", missing(reason)),
-                    tinted(
-                        section(m, "선택한 프로세스").child(hint(m, missing(reason))),
-                        m.caution,
-                        cue,
-                        DetailCue::ProcessStatus(ProcessIssue::Unavailable),
-                    ),
-                )),
+                ProcessSelection::Unavailable(reason) => self.state.selected_process(r).map(|id| {
+                    let label = format!("PID {} · {}", id.pid, missing(reason));
+                    process_status(
+                        label.clone(),
+                        tinted(
+                            section(m, "선택한 프로세스").child(hint(m, label)),
+                            m.caution,
+                            cue,
+                            DetailCue::ProcessStatus(ProcessIssue::Unavailable),
+                        ),
+                    )
+                }),
             })
             .children(process_list);
         v_flex().gap_4().child(summary).child(
@@ -582,7 +619,7 @@ fn process_identity(
     resource: Resource,
     id: ProcessId,
     identity: String,
-    value: Option<String>,
+    value: String,
     cue: Option<(DetailCue, f32)>,
 ) -> Div {
     h_flex()
@@ -600,7 +637,7 @@ fn process_identity(
             cue,
             DetailCue::ProcessIdentity(id),
         ))
-        .children(value.map(|value| number(value).text_sm()))
+        .child(number(value).text_sm())
 }
 
 fn selected_bar(m: Metrics, r: Resource, fill: Option<(f32, bool)>) -> impl IntoElement {
@@ -654,33 +691,32 @@ fn app_id(owner: &Owner) -> String {
     }
 }
 
+fn owner_label<'a>(owner: &Owner, name: &'a str) -> &'a str {
+    match owner {
+        Owner::Unassigned => "기타 (소속 앱 미확인)",
+        Owner::App(_) | Owner::System => name,
+    }
+}
+
 fn activity_metric<S>(
     activity: &ActivityPresentation<S>,
     resource: Resource,
     sample: &DashboardSample,
-) -> Option<String> {
+) -> String {
     match resource {
-        Resource::Gpu
-            if activity.usage().gpu.value == Observation::Missing(mactivity::apps::APP_GPU) =>
-        {
-            None
-        }
         Resource::Ram => {
             let value = current_value(&activity.usage().footprint, sample.stamp());
-            Some(with_reason(value, measurement_text(value, megabytes)))
+            with_reason(value, measurement_text(value, megabytes))
         }
         Resource::Cpu => {
             let value = activity.value(resource);
-            Some(with_reason(value, measurement_text(value, percent)))
+            with_reason(value, measurement_text(value, percent))
         }
-        Resource::Gpu => Some(with_reason(
-            activity.value(resource),
-            activity.text(resource),
-        )),
+        Resource::Gpu => with_reason(activity.value(resource), activity.text(resource)),
     }
 }
 
-fn row_heading(m: Metrics, name: &str, value: Option<String>) -> Div {
+fn row_heading(m: Metrics, name: &str, value: String) -> Div {
     h_flex()
         .min_w_0()
         .gap_2()
@@ -696,14 +732,14 @@ fn row_heading(m: Metrics, name: &str, value: Option<String>) -> Div {
                 .test_support()
                 .child(name.to_owned()),
         )
-        .children(value.map(|value| {
+        .child(
             number(value.clone())
                 .flex_shrink_0()
                 .id("app-metric")
                 .role(Role::Label)
                 .aria_label(value)
-                .test_support()
-        }))
+                .test_support(),
+        )
 }
 
 #[cfg(all(test, debug_assertions))]

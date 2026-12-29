@@ -1,12 +1,12 @@
 use super::{
     metric_motion::progress,
     visual::{
-        Metrics, TraceUnit, fact, fact_with_value, heading, hint, missing, number, scalar, section,
-        system, trace, transfer, transfer_rate,
+        Metrics, TraceUnit, fact, heading, hint, missing, scalar, section, system, trace, transfer,
+        transfer_rate,
     },
 };
 use crate::dashboard_model::{DashboardSample, Resource, TrendKey, current_value};
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use mactivity::{
     apps::Owner,
@@ -85,13 +85,18 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Optio
         | Observation::Partial {
             subtotal: native, ..
         } => {
-            let (primary, label) = match native.network.default.as_ref() {
+            let (primary, identity) = match native.network.default.as_ref() {
                 Observation::Measured(name) => (Some(name), name.clone()),
                 Observation::Partial { reason, .. } | Observation::Missing(reason) => {
                     (None, missing(reason))
                 }
             };
-            let value = number(label.clone()).text_sm().relative();
+            let names = &native.network.display_names;
+            let name = primary.and_then(|id| names.get(id));
+            let value = heading(name.unwrap_or(&identity).clone())
+                .text_sm()
+                .min_w_0()
+                .relative();
             let value = if let Some(t) = primary.and(feedback) {
                 value
                     .bg(m.trace(Resource::Cpu).opacity(0.26 * (1. - t)))
@@ -117,16 +122,25 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Optio
                 value.into_any_element()
             };
             route = route.child(
-                fact_with_value(m, "인터페이스", value)
+                h_flex()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(value)
+                    .children(name.map(|_| hint(m, identity.clone())))
                     .id("network-default-interface")
                     .role(Role::Label)
-                    .aria_value(label)
+                    .aria_label(name.map_or("기본 연결", String::as_str).to_owned())
+                    .aria_value(identity)
                     .test_support(),
             );
             let interface = |id: &String| {
                 let scope = TransferScope::Interface(id.clone());
                 let data = native.transfers.iter().find(|t| t.incoming.scope == scope);
-                let title = (Some(id) != primary).then(|| id.clone());
+                let title = (Some(id) != primary).then(|| match names.get(id) {
+                    Some(name) => format!("{name} · {id}"),
+                    None => id.clone(),
+                });
                 transfer(m, scope, title, data, sample)
             };
             if let Some(id) = primary {
@@ -139,7 +153,7 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Optio
                 .filter(|id| Some(*id) != primary)
                 .peekable();
             if remaining.peek().is_some() {
-                other = Some(section(m, "기타 인터페이스").children(remaining.map(interface)));
+                other = Some(section(m, "다른 연결").children(remaining.map(interface)));
             }
         }
         Observation::Missing(reason) => route = route.child(hint(m, missing(reason))),
@@ -147,17 +161,21 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, feedback: Optio
     v_flex()
         .gap_4()
         .child(route)
-        .child(app_transfers(sample, m))
+        .children(app_transfers(sample, m))
         .children(other)
 }
 
-fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
-    let body = section(m, "앱별 전송 속도");
+fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Option<impl IntoElement> {
+    let body = section(m, "앱별 전송 속도")
+        .id("app-network-rates")
+        .role(Role::Group)
+        .aria_label("앱별 전송 속도")
+        .test_support();
     let Some(sample) = sample else {
-        return body.child(hint(m, missing(Missing::Pending)));
+        return Some(body.child(hint(m, missing(Missing::Pending))));
     };
     if let Some(reason) = sample.apps_reason() {
-        return body.child(hint(m, missing(reason)));
+        return Some(body.child(hint(m, missing(reason))));
     }
 
     let mut apps = sample
@@ -169,7 +187,7 @@ fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
         })
         .peekable();
     if apps.peek().is_none() {
-        return body.child(hint(m, "표시할 앱 없음"));
+        return Some(body.child(hint(m, "표시할 앱 없음")));
     }
 
     let rate_at = |reading| current_value(reading, sample.stamp());
@@ -179,25 +197,19 @@ fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
             .into_iter()
             .all(|reading| matches!(rate_at(reading), Observation::Missing(Missing::Unsupported)))
     }) {
-        return body.child(
-            hint(m, "미지원")
-                .id("app-network-status")
-                .role(Role::Status)
-                .aria_label("앱별 전송 속도 미지원")
-                .test_support(),
-        );
+        return None;
     }
 
-    body.children(apps.map(|(app, path)| {
+    Some(body.children(apps.map(|(app, path)| {
         let usage = app.activity().usage();
         let channels = [
             (
                 "receive",
-                "수신",
+                "다운로드",
                 &usage.received,
                 TrendKey::AppReceived as fn(Owner) -> TrendKey,
             ),
-            ("send", "송신", &usage.sent, TrendKey::AppSent),
+            ("send", "업로드", &usage.sent, TrendKey::AppSent),
         ];
         v_flex()
             .min_w_0()
@@ -240,5 +252,5 @@ fn app_transfers(sample: Option<&DashboardSample>, m: Metrics) -> Div {
                         )
                     }))
             }))
-    }))
+    })))
 }

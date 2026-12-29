@@ -79,7 +79,7 @@ fn diagnosis_enable_save_failure_is_shown_in_open_alert_settings(cx: &mut TestAp
             status.visible()
                 && status
                     .label()
-                    .is_some_and(|label| label.contains("저장 실패"))
+                    .is_some_and(|label| label.contains("저장하지 못했습니다."))
         })
     });
 }
@@ -180,7 +180,7 @@ fn diagnosis_preference_failure(cx: &mut TestAppContext) {
                 .find("alert-status")
                 .label()
                 .unwrap()
-                .contains("재실행 시 켜질 수 있음"),
+                .contains("앱을 재실행하면 알림이 다시 켜질 수 있습니다."),
             "the alert setting must warn that a failed disable can revert on restart"
         );
         assert!(window.try_find("retry-alert-disable").is_some());

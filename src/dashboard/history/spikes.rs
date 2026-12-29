@@ -31,7 +31,8 @@ impl DashboardView {
             .min_w_0()
             .px_4()
             .when(self.history.alert_expired, |d| {
-                let text = "알림 당시 기록이 만료되었습니다.";
+                let text =
+                    "알림 당시 상세 사용량이 만료되었습니다. 상세 사용량은 최근 15분만 볼 수 있습니다.";
                 d.child(
                     hint(m, text)
                         .id("alert-history-expired")
@@ -54,9 +55,9 @@ impl DashboardView {
                 .ghost()
                 .small()
                 .label(if open {
-                    "급등 요약 접기"
+                    "높은 사용량 기록 접기"
                 } else {
-                    "급등 요약"
+                    "높은 사용량 기록"
                 })
                 .selected(open)
                 .disabled(disabled)
@@ -76,7 +77,10 @@ impl DashboardView {
         };
         let Ok(snapshot) = session.diagnosis() else {
             self.reconcile_spike_expiry(resource, None, cx);
-            return panel.child(hint(m, "요약 조회 실패"));
+            return panel.child(hint(
+                m,
+                "높은 사용량 기록을 불러오지 못했습니다. 앱을 다시 여세요.",
+            ));
         };
         let mut summaries = snapshot
             .summaries
@@ -91,23 +95,25 @@ impl DashboardView {
             })
             .peekable();
         let status = match (snapshot.settings_loaded, snapshot.status) {
-            (false, _) => Some("설정 읽기 실패 · 앱 다시 열기"),
+            (false, _) => Some("설정을 읽지 못했습니다. 앱을 다시 여세요."),
             (true, StoreStatus::Failed(StoreFailure::Access(_)))
                 if !snapshot.summaries_restored =>
             {
-                Some("요약 접근 실패 · 앱 다시 열기")
+                Some("높은 사용량 기록을 읽지 못했습니다. 앱을 다시 여세요.")
             }
             (true, StoreStatus::Failed(StoreFailure::Write(_))) if !snapshot.summaries_restored => {
-                Some("요약 저장 실패 · 설정에서 저장 상태 확인")
+                Some("높은 사용량 기록을 저장하지 못했습니다. 설정에서 저장 상태를 확인하세요.")
             }
-            (true, StoreStatus::Saving) => Some("저장 중"),
+            (true, StoreStatus::Saving) => Some("높은 사용량 기록을 저장하고 있습니다."),
             (true, StoreStatus::Ready | StoreStatus::Failed(_)) => {
                 if summaries.peek().is_some() {
                     None
                 } else if snapshot.preferences.record_spikes {
-                    Some("급등 요약 없음")
+                    Some(
+                        "최근 24시간에 저장된 높은 사용량 기록이 없습니다. CPU 사용률이나 메모리 압력이 30초 이상 높게 유지되면 기록합니다.",
+                    )
                 } else {
-                    Some("요약 저장 꺼짐")
+                    Some("기록 저장이 꺼져 있습니다. 설정에서 ‘높은 사용량 기록 저장’을 켜세요.")
                 }
             }
         };
@@ -115,6 +121,7 @@ impl DashboardView {
         let mut next: Option<Instant> = None;
         let panel = panel.child(
             section(m, "최근 24시간")
+                .child(hint(m, "당시 상세 사용량은 최근 15분만 볼 수 있습니다."))
                 .children(status.map(|text| {
                     hint(m, text)
                         .id("spike-summary-status")
@@ -146,7 +153,7 @@ impl DashboardView {
                                     })),
                             )
                         }
-                        None => row.child(hint(m, "상세 기록 없음")),
+                        None => row.child(hint(m, "당시 상세 사용량이 남아 있지 않습니다.")),
                     }
                 })),
         );

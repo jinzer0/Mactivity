@@ -196,6 +196,7 @@ fn diagnosis_tiny_app_values_survive_leader_navigation(cx: &mut TestAppContext) 
             skipped_denied: 0,
             skipped_stale: 0,
             skipped_unavailable: 0,
+            unreadable_pids: Vec::new(),
         }));
     publish(stamp, Arc::new(DashboardStream::default().present(frame)));
     cx.run_until_parked();

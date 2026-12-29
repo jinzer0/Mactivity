@@ -1,7 +1,9 @@
-use super::super::{DashboardView, Inspection, Resource, Selection, local_time, time_of_day};
+use super::super::{
+    DashboardView, Inspection, Resource, Selection, Target, local_time, time_of_day,
+};
 use crate::{
     dashboard::{
-        insight::{measured_fact, pressure_text},
+        insight::{measured_fact, measured_value, pressure_text},
         visual::{
             Metrics, hint, megabytes, memory_capacity, number, percent, resource_percent, section,
         },
@@ -17,8 +19,113 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
     apps::Owner,
-    metrics::{Missing, Observation},
+    metrics::{Missing, Observation, Stamp},
 };
+use std::{
+    cell::Cell,
+    time::{Duration, Instant, SystemTime},
+};
+
+#[derive(IntoElement)]
+pub(super) struct FrozenTimeAxis {
+    metrics: Metrics,
+    end: Stamp,
+    span: Duration,
+    recorded_end: Option<SystemTime>,
+    can_estimate: bool,
+    gap: Option<Stamp>,
+}
+
+impl FrozenTimeAxis {
+    pub(super) fn new(i: &Inspection, metrics: Metrics, can_estimate: bool) -> Self {
+        let end = i.query.end;
+        let recorded_end = match &i.selection {
+            Some(Selection::Found { sample, .. }) => {
+                let stamp = sample.stamp();
+                sample
+                    .wall_time()
+                    .checked_add(end.at.saturating_duration_since(stamp.at))
+            }
+            _ => None,
+        };
+        let gap = match (&i.selection, i.query.target) {
+            (Some(Selection::Gap), Target::Cursor(at)) => Some(at),
+            _ => None,
+        };
+        Self {
+            metrics,
+            end,
+            span: i.query.span,
+            recorded_end,
+            can_estimate,
+            gap,
+        }
+    }
+}
+
+impl RenderOnce for FrozenTimeAxis {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let m = self.metrics;
+        // Axis metadata belongs to this frozen endpoint, not the moving cursor
+        // or the selected duration. Keep the first recorded clock through gaps.
+        let clock = window.use_keyed_state(format!("history-clock:{:?}", self.end), cx, |_, _| {
+            let estimated = self
+                .can_estimate
+                .then(|| Instant::now().checked_duration_since(self.end.at))
+                .flatten()
+                .and_then(|age| SystemTime::now().checked_sub(age));
+            (Cell::new(None), estimated)
+        });
+        let (recorded, estimated) = clock.read(cx);
+        let recorded_end = recorded.get().or(self.recorded_end);
+        recorded.set(recorded_end);
+        let end = recorded_end.or(*estimated);
+        let at = |offset| {
+            end.and_then(|end| end.checked_sub(offset))
+                .and_then(local_time)
+                .map(time_of_day)
+                .unwrap_or_else(|| "—".into())
+        };
+        let marker = |id, label, offset| {
+            let time = at(offset);
+            measured_value(hint(m, format!("{label} {time}")), id, label, time)
+        };
+        v_flex()
+            .min_w_0()
+            .gap_1()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_2()
+                    .child(marker("history-start", "시작", self.span))
+                    .child(marker("history-end", "끝", Duration::ZERO)),
+            )
+            .child(hint(
+                m,
+                if recorded_end.is_none() && end.is_some() {
+                    "0–100% · 현지 시각 (추정)"
+                } else {
+                    "0–100% · 현지 시각"
+                },
+            ))
+            .child(
+                hint(m, "선이 비어 있는 구간은 기록 없음")
+                    .id("history-gap-legend")
+                    .role(Role::Label)
+                    .aria_label("선이 비어 있는 구간은 기록 없음")
+                    .test_support(),
+            )
+            .children(self.gap.map(|gap| {
+                measured_fact(
+                    m,
+                    "history-gap-time",
+                    "선택한 시각",
+                    at(self.end.at.saturating_duration_since(gap.at)),
+                )
+            }))
+    }
+}
 
 impl DashboardView {
     pub(in crate::dashboard::history) fn history_summary(
@@ -140,7 +247,7 @@ impl DashboardView {
                 Some(format!("앱 사용량 — · {}", missing_text(reason)))
             }
         };
-        section(m, "상위 앱")
+        section(m, "측정된 사용량이 높은 앱")
             .children(status.map(|text| hint(m, text)))
             .children(ranking.leaders.iter().filter_map(|entry| {
                 let Owner::App(path) = &entry.app.owner else {

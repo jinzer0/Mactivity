@@ -33,7 +33,7 @@ fn recovery13_alert_write_after_recovery(cx: &mut TestAppContext) {
     next_write(cx, &receipts);
     let recovered = restored_panels(cx, window);
     for ((resource, rows, status), (expected_resource, expected_reading)) in
-        recovered.iter().zip([("CPU", "90%"), ("RAM", "8000 MB")])
+        recovered.iter().zip([("CPU", "90%"), ("RAM", "8 GB")])
     {
         assert_eq!(resource.as_deref(), Some(expected_resource));
         assert!(
@@ -71,7 +71,12 @@ fn recovery13_alert_write_after_recovery(cx: &mut TestAppContext) {
         assert_eq!(window.find("notify-sustained").checked(), Some(false));
         assert_eq!(window.find("record-spikes").checked(), Some(true));
         let alert = window.find("alert-status");
-        assert!(alert.visible() && alert.label().is_some_and(|text| text.contains("저장 실패")));
+        assert!(
+            alert.visible()
+                && alert
+                    .label()
+                    .is_some_and(|text| text.contains("저장하지 못했습니다."))
+        );
         assert!(window.find("retry-alert-disable").visible());
     });
     let settings = record_status(cx, window);
@@ -127,13 +132,13 @@ fn recovery14_enable_after_recovery(cx: &mut TestAppContext) {
     let recovered_settings = record_status(cx, window);
     assert!(
         recovered_settings.as_deref().is_some_and(|status| {
-            status.contains("기록 중지") && !reports_summary_failure(status)
+            status.contains("기록이 중지되었습니다.") && !reports_summary_failure(status)
         }),
         "recording must stay stopped after recovery: {recovered_settings:?}"
     );
     let recovered = restored_panels(cx, window);
     for ((resource, rows, status), (expected_resource, expected_reading)) in
-        recovered.iter().zip([("CPU", "90%"), ("RAM", "8000 MB")])
+        recovered.iter().zip([("CPU", "90%"), ("RAM", "8 GB")])
     {
         assert_eq!(resource.as_deref(), Some(expected_resource));
         assert!(
@@ -161,7 +166,12 @@ fn recovery14_enable_after_recovery(cx: &mut TestAppContext) {
     assert_eq!(fs::read(&settings_path).unwrap(), committed);
     drive(cx, window, |window, _| {
         let alert = window.find("alert-status");
-        assert!(alert.visible() && alert.label().is_some_and(|text| text.contains("저장 실패")));
+        assert!(
+            alert.visible()
+                && alert
+                    .label()
+                    .is_some_and(|text| text.contains("저장하지 못했습니다."))
+        );
         assert_eq!(window.find("record-spikes").checked(), Some(true));
     });
     let settings = record_status(cx, window);
@@ -178,7 +188,7 @@ fn recovery14_enable_after_recovery(cx: &mut TestAppContext) {
             .iter()
             .all(|(_, _, status)| !status.as_deref().is_some_and(reports_summary_failure))
             && settings.as_deref().is_some_and(|status| {
-                status.contains("기록 중지") && !reports_summary_failure(status)
+                status.contains("기록이 중지되었습니다.") && !reports_summary_failure(status)
             }),
         "alert enable failure must not report summary failure: panels={panels:?}, settings={settings:?}"
     );

@@ -3,21 +3,26 @@ mod consent;
 mod menu;
 
 use super::visual::{Metrics, heading, hint};
+use crate::dashboard_model::Resource;
+use crate::runtime::MonitorSession;
 pub(crate) use consent::{ConsentChange, ConsentSettings};
 use gpui_kit::base::{
     FocusTrapElement,
     motion::{Easing, Presence, Transition},
 };
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Selectable, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
     button::{Button, ButtonVariants},
-    h_flex, v_flex,
+    dialog::{DialogEntrance, DialogFooter},
+    h_flex,
+    switch::Switch,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::sampling::SampleInterval;
 pub(crate) use menu::{MenuChange, MenuSettings};
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 gpui_kit::actions!(mactivity_settings, [ShowSettings, DismissSettings]);
 
@@ -121,6 +126,7 @@ pub(super) fn interval_label(interval: SampleInterval) -> &'static str {
 
 pub(super) enum SettingsEvent {
     Select(SampleInterval),
+    AdvancedSensors(bool),
     Dismiss,
     Menu(MenuChange),
     Consent(ConsentChange),
@@ -130,6 +136,7 @@ pub(super) struct SettingsPresentation {
     metrics: Metrics,
     interval: SampleInterval,
     save_failed: bool,
+    advanced: bool,
     menu: Option<MenuSettings>,
     consent: Option<ConsentSettings>,
 }
@@ -140,9 +147,15 @@ impl SettingsPresentation {
             metrics,
             interval,
             save_failed,
+            advanced: false,
             menu: None,
             consent: None,
         }
+    }
+
+    pub(super) const fn with_advanced(mut self, advanced: bool) -> Self {
+        self.advanced = advanced;
+        self
     }
 
     pub(super) fn with_menu(mut self, menu: Option<MenuSettings>) -> Self {
@@ -158,6 +171,77 @@ impl SettingsPresentation {
 
 struct OpenSettings {
     previous_focus: Option<WeakFocusHandle>,
+    clear: Rc<ClearConfirmation>,
+}
+
+struct ClearConfirmation {
+    trigger: FocusHandle,
+    active: Cell<bool>,
+}
+
+impl ClearConfirmation {
+    fn open(self: &Rc<Self>, handler: SettingsHandler, window: &mut Window, cx: &mut App) {
+        if window.has_active_dialog(cx) || !MonitorSession::can_clear_summaries(cx) {
+            return;
+        }
+        self.active.set(true);
+        self.trigger.focus(window, cx);
+        let prompt = Rc::clone(self);
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let escape = Rc::clone(&prompt);
+            let cancel = Rc::clone(&prompt);
+            let delete = Rc::clone(&prompt);
+            let handler = Rc::clone(&handler);
+            let available = MonitorSession::can_clear_summaries(cx);
+            alert
+                .centered()
+                .entrance(DialogEntrance::None)
+                .title("저장된 기록을 모두 삭제할까요?")
+                .description(if available {
+                    "삭제한 기록은 복구할 수 없습니다. 실시간 기록은 유지됩니다."
+                } else {
+                    "지금은 삭제할 수 없습니다. 설정에서 저장 상태를 확인하세요."
+                })
+                // Enter dispatches the dialog's Confirm action, not an explicit Delete.
+                .on_ok(|_, _, _| false)
+                .on_close(move |_, _, _| escape.active.set(false))
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("cancel-clear-summaries")
+                                .label("취소")
+                                .on_click(move |_, window, cx| {
+                                    cancel.dismiss(window, cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("confirm-clear-summaries")
+                                .danger()
+                                .label("삭제")
+                                .disabled(!available)
+                                .on_click(move |_, window, cx| {
+                                    if delete.dismiss(window, cx)
+                                        && MonitorSession::can_clear_summaries(cx)
+                                    {
+                                        handler(
+                                            &SettingsEvent::Consent(ConsentChange::Clear),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                        ),
+                )
+        });
+    }
+
+    fn dismiss(&self, window: &mut Window, cx: &mut App) -> bool {
+        if !self.active.replace(false) {
+            return false;
+        }
+        window.close_dialog(cx);
+        true
+    }
 }
 
 pub(super) struct SettingsPanel {
@@ -196,6 +280,10 @@ impl SettingsPanel {
 
         self.open = Some(OpenSettings {
             previous_focus: window.focused(cx).map(|focus| focus.downgrade()),
+            clear: Rc::new(ClearConfirmation {
+                trigger: cx.focus_handle().tab_stop(true),
+                active: Cell::new(false),
+            }),
         });
         let focus = CHOICES
             .iter()
@@ -207,6 +295,7 @@ impl SettingsPanel {
 
     pub(super) fn close(&mut self, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
         if let Some(open) = self.open.take() {
+            open.clear.dismiss(window, cx);
             let previous = open
                 .previous_focus
                 .and_then(|focus| focus.upgrade())
@@ -223,9 +312,10 @@ impl SettingsPanel {
         Some(SettingsLayer {
             presentation,
             scroll: self.scroll.clone(),
-            controls: self.open.as_ref().map(|_| SettingsControls {
+            controls: self.open.as_ref().map(|open| SettingsControls {
                 scope: self.scope.clone(),
                 choices: self.choices.clone(),
+                clear: Rc::clone(&open.clear),
                 on_event: Rc::new(on_event),
             }),
         })
@@ -237,6 +327,7 @@ type SettingsHandler = Rc<dyn Fn(&SettingsEvent, &mut Window, &mut App)>;
 struct SettingsControls {
     scope: FocusHandle,
     choices: [FocusHandle; CHOICES.len()],
+    clear: Rc<ClearConfirmation>,
     on_event: SettingsHandler,
 }
 
@@ -348,17 +439,48 @@ impl RenderOnce for SettingsLayer {
         } else {
             choices.into_any_element()
         };
+        const SENSOR_LABEL: &str = "온도·전력 추가 측정";
+        const SENSOR_RESET: &str = "앱을 종료하면 꺼집니다.";
+        let sensors = v_flex()
+            .gap_1()
+            .p_3()
+            .rounded(m.radius)
+            .bg(m.surface)
+            .child(if let Some(controls) = &self.controls {
+                let on_event = controls.on_event.clone();
+                Switch::new("advanced-sensors")
+                    .label(SENSOR_LABEL)
+                    .small()
+                    .color(m.trace(Resource::Cpu))
+                    .checked(self.presentation.advanced)
+                    .on_change(move |checked, window, cx| {
+                        on_event(&SettingsEvent::AdvancedSensors(*checked), window, cx);
+                    })
+                    .into_any_element()
+            } else {
+                div().text_sm().child(SENSOR_LABEL).into_any_element()
+            })
+            .child(
+                hint(m, SENSOR_RESET)
+                    .id("advanced-sensors-reset")
+                    .role(Role::Label)
+                    .aria_label(SENSOR_RESET)
+                    .test_support(),
+            );
         let content = v_flex()
             .max_w_96()
             .gap_3()
             .p_4()
             .child(choices)
+            .child(sensors)
             .children(self.presentation.menu.map(|menu| {
                 menu.render(m, self.controls.as_ref().map(|controls| &controls.on_event))
             }))
-            .children(self.presentation.consent.map(|consent| {
-                consent.render(m, self.controls.as_ref().map(|controls| &controls.on_event))
-            }));
+            .children(
+                self.presentation
+                    .consent
+                    .map(|consent| consent.render(m, self.controls.as_ref())),
+            );
         let layer = v_flex().absolute().inset_0().bg(m.background);
         if let Some(controls) = self.controls {
             layer

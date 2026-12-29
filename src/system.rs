@@ -215,6 +215,8 @@ pub struct VolumeId(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
     pub id: VolumeId,
+    /// A public mount's single display component, never a mount path.
+    pub display_name: Option<String>,
     pub container: u64,
     pub mounted: bool,
     pub startup_data: bool,
@@ -254,11 +256,13 @@ pub struct Interface {
     pub underlying: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct NetworkSelection {
     /// Exactly one verified physical source, or a reason; never physical + VPN.
     pub default: Observation<String>,
     pub detail: Vec<String>,
+    /// Localized metadata keyed by BSD identity, independent of rate baselines.
+    pub display_names: BTreeMap<String, String>,
 }
 
 pub fn select_network(interfaces: &[Interface]) -> NetworkSelection {
@@ -299,6 +303,7 @@ pub fn select_network(interfaces: &[Interface]) -> NetworkSelection {
             Observation::Missing(Missing::Unavailable)
         },
         detail: active.iter().map(|i| i.id.clone()).collect(),
+        display_names: BTreeMap::new(),
     }
 }
 
@@ -626,7 +631,7 @@ impl SystemCollector {
         Observation::Measured(NativeSample {
             system,
             volumes: select_volumes(&native.volumes),
-            network: select_network(&native.interfaces),
+            network: native.network,
             transfers,
             started,
             finished: Stamp {
@@ -772,6 +777,7 @@ mod native {
         fn SCDynamicStoreCopyValue(store: Ref, key: Ref) -> Ref;
         fn SCNetworkInterfaceCopyAll() -> Ref;
         fn SCNetworkInterfaceGetBSDName(interface: Ref) -> Ref;
+        fn SCNetworkInterfaceGetLocalizedDisplayName(interface: Ref) -> Ref;
         fn SCNetworkInterfaceGetInterface(interface: Ref) -> Ref;
     }
     unsafe extern "C" {
@@ -1384,6 +1390,46 @@ mod native {
         };
         VolumeId((u64::from(words[0]) << 32) | u64::from(words[1]))
     }
+    fn display_name(mut name: String) -> Option<String> {
+        // Keep one line and prevent bidi overrides from disguising an adjacent ID.
+        name.retain(|ch| {
+            !ch.is_control()
+                && !matches!(ch, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        });
+        let name = name.trim();
+        (!matches!(name, "" | "." | "..")).then(|| name.to_owned())
+    }
+
+    fn volume_name(mount: &[u8]) -> Option<String> {
+        let path = CStr::from_bytes_until_nul(mount).ok()?.to_str().ok()?;
+        let name = path.strip_prefix("/Volumes/")?;
+        if name.contains('/') {
+            return None;
+        }
+        display_name(name.to_owned())
+    }
+
+    #[test]
+    fn volume_names_only_expose_a_single_safe_public_mount_component() {
+        assert_eq!(
+            volume_name("/Volumes/ 작업\n용\u{202e} SSD \0tail".as_bytes()).as_deref(),
+            Some("작업용 SSD")
+        );
+        for path in [
+            "/System/Volumes/Data\0",
+            "/Users/person/private\0",
+            "/private/Volumes/docs\0",
+            "/Volumes/docs/private\0",
+            "/Volumes/..\0",
+            "/Volumes/\n\0",
+            "/Volumes/unterminated",
+        ] {
+            assert_eq!(volume_name(path.as_bytes()), None, "{path:?}");
+        }
+        assert_eq!(volume_name(b"/Volumes/\xff\0"), None);
+    }
+
     fn volume(stat: &libc::statfs, startup_data: bool) -> Option<Volume> {
         let block = u64::from(stat.f_bsize);
         let id = volume_id(stat);
@@ -1391,6 +1437,7 @@ mod native {
         // unresolved here; selection never aggregates volumes by this field.
         Some(Volume {
             id,
+            display_name: volume_name(&stat.f_mntonname.map(i8::cast_unsigned)),
             container: 0,
             mounted: true,
             startup_data,
@@ -1608,7 +1655,7 @@ mod native {
     fn network(
         stamp: Stamp,
         budget: &Budget<'_>,
-    ) -> Result<(Vec<Interface>, Vec<RawTransfer>), Missing> {
+    ) -> Result<(NetworkSelection, Vec<RawTransfer>), Missing> {
         let mut physical = BTreeSet::new();
         each_service(c"IOEthernetInterface", budget, |entry| {
             if let Some(name) = property(entry, c"BSD Name").and_then(|p| text(p.0)) {
@@ -1630,6 +1677,7 @@ mod native {
             }
         }
         let mut underlying = BTreeMap::new();
+        let mut names = BTreeMap::new();
         budget.check()?;
         // SAFETY: CopyAll returns a retained CFArray of borrowed SC interface refs.
         if let Some(all) = Cf::owned(unsafe { SCNetworkInterfaceCopyAll() })
@@ -1642,6 +1690,17 @@ mod native {
                 // return borrowed references valid while all is live.
                 let root = unsafe { CFArrayGetValueAtIndex(all.0, index) };
                 let name = text(unsafe { SCNetworkInterfaceGetBSDName(root) });
+                if let Some(id) = &name {
+                    // SAFETY: CopyAll keeps this SCNetworkInterface alive. Get returns a
+                    // borrowed nullable CFString; text copies it before the array drops.
+                    let value = budget
+                        .call(|| unsafe { SCNetworkInterfaceGetLocalizedDisplayName(root) })?;
+                    if let Some(label) = text(value).and_then(display_name)
+                        && label != *id
+                    {
+                        names.insert(id.clone(), label);
+                    }
+                }
                 let mut layer = root;
                 for _ in 0..8 {
                     budget.check()?;
@@ -1749,7 +1808,10 @@ mod native {
             }
             offset += message_len;
         }
-        Ok((interfaces, transfers))
+        let mut selection = select_network(&interfaces);
+        names.retain(|id, _| selection.detail.contains(id));
+        selection.display_names = names;
+        Ok((selection, transfers))
     }
     fn gpu(
         stamp: Stamp,
@@ -1893,7 +1955,7 @@ mod native {
     pub(super) struct RawNative {
         pub system: RawSystemSnapshot,
         pub volumes: Vec<Volume>,
-        pub interfaces: Vec<Interface>,
+        pub network: NetworkSelection,
         pub transfers: Vec<RawTransfer>,
         pub sensor_attempts: Vec<String>,
         pub clock: Option<ClockSnapshot>,
@@ -1984,15 +2046,17 @@ mod native {
             Observation::Measured(value) => value,
             Observation::Missing(_) | Observation::Partial { .. } => Vec::new(),
         };
-        let (interfaces, network) = match query(
+        let (network, network_transfers) = match query(
             "SCDynamicStore:PrimaryInterface+sysctl:NET_RT_IFLIST2",
             network(stamp, &budget),
             &mut queries,
         )? {
             Observation::Measured(value) => value,
-            Observation::Missing(_) | Observation::Partial { .. } => (Vec::new(), Vec::new()),
+            Observation::Missing(_) | Observation::Partial { .. } => {
+                (select_network(&[]), Vec::new())
+            }
         };
-        transfers.extend(network);
+        transfers.extend(network_transfers);
         let mut sensors = Vec::new();
         let gpu = match query(
             "IORegistry:IOAccelerator:PerformanceStatistics",
@@ -2124,7 +2188,7 @@ mod native {
                 sensors,
             },
             volumes,
-            interfaces,
+            network,
             transfers,
             sensor_attempts,
             clock,
@@ -2698,6 +2762,7 @@ mod contracts {
         vec![
             Volume {
                 id: VolumeId(1),
+                display_name: Some("Archive".into()),
                 container: 10,
                 mounted: true,
                 startup_data: false,
@@ -2706,6 +2771,7 @@ mod contracts {
             },
             Volume {
                 id: VolumeId(2),
+                display_name: None,
                 container: 10,
                 mounted: true,
                 startup_data: true,
@@ -2714,6 +2780,7 @@ mod contracts {
             },
             Volume {
                 id: VolumeId(3),
+                display_name: None,
                 container: 30,
                 mounted: true,
                 startup_data: false,
@@ -2722,6 +2789,7 @@ mod contracts {
             },
             Volume {
                 id: VolumeId(4),
+                display_name: None,
                 container: 40,
                 mounted: false,
                 startup_data: false,

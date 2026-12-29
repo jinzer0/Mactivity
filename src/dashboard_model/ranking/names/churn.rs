@@ -35,6 +35,7 @@ fn frame(stamp: Stamp, owners: impl IntoIterator<Item = (Owner, f64)>) -> Produc
         skipped_denied: 0,
         skipped_stale: 0,
         skipped_unavailable: 0,
+        unreadable_pids: Vec::new(),
     }))
 }
 

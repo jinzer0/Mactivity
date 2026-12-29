@@ -91,12 +91,14 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
     let mut fixture = FixtureStream::new(FixtureKind::Cpu40);
     let mut stream = DashboardStream::default();
     let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    let local = std::process::Command::new("/bin/date")
-        .args(["-r", "1800000000", "+%H:%M:%S"])
-        .output()
-        .unwrap();
-    assert!(local.status.success());
-    let expected_clock = String::from_utf8(local.stdout).unwrap();
+    let [expected_clock, short_start, long_start] = [0, 60, 900].map(|age| {
+        let local = std::process::Command::new("/bin/date")
+            .args(["-r", &(1_800_000_000 - age).to_string(), "+%H:%M:%S"])
+            .output()
+            .unwrap();
+        assert!(local.status.success());
+        String::from_utf8(local.stdout).unwrap().trim().to_owned()
+    });
     for remaining in (0..=32).rev() {
         let stamp = Stamp {
             at: end.at - Duration::from_secs(remaining),
@@ -137,6 +139,8 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
             win.try_find("history-inspect").is_some(),
             "CPU detail must expose a keyboard-accessible history entry"
         );
+        assert_eq!(win.find("history-900").label(), Some("15분 기록 보기"));
+        assert!(win.try_find("history-60").is_none());
         win.click("history-900", cx);
     })
     .unwrap();
@@ -145,7 +149,30 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
         win.render_frame(cx);
         assert_eq!(
             win.find("history-time").value(),
-            Some(expected_clock.trim())
+            Some(expected_clock.as_str())
+        );
+        assert_eq!(
+            win.find("history-end").value(),
+            Some(expected_clock.as_str())
+        );
+        assert_eq!(win.find("history-start").value(), Some(long_start.as_str()));
+        assert_eq!(
+            win.find("history-live").label(),
+            Some("실시간으로 돌아가기")
+        );
+        win.click("history-60", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("history-start").value(),
+            Some(short_start.as_str())
+        );
+        assert_eq!(
+            win.find("history-end").value(),
+            Some(expected_clock.as_str())
         );
         win.click("history-open:/Fixture/Browser.app", cx);
         let inspector = win.find("process-inspector");
@@ -165,6 +192,12 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
             win.render_frame(cx);
             let chart = win.find("history-chart");
             assert!(chart.visible());
+            for id in ["history-start", "history-end", "history-gap-legend"] {
+                let metadata = win.find(id);
+                assert!(metadata.visible(), "{id} at {width}px");
+                assert!(metadata.bounds().left() >= chart.bounds().left());
+                assert!(metadata.bounds().right() <= chart.bounds().right());
+            }
             let width = f32::from(chart.bounds().size.width);
             // Click 10.5 seconds before the fixed endpoint, inside the plateau.
             let x = 1.5 + (width - 3.) * (1. - 10.5 / 900.);
@@ -197,6 +230,11 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
         .update_window(window, |_, win, cx| {
             win.render_frame(cx);
             assert_eq!(win.find("history-total").value(), Some("90%"));
+            assert_eq!(
+                win.find("history-end").value(),
+                Some(expected_clock.as_str()),
+                "new live data must not move the frozen clock"
+            );
             let before = win.find("history-time").value().unwrap().to_owned();
             win.press("right", cx);
             before
@@ -211,9 +249,7 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
         assert_eq!(win.find("history-900").focused(), Some(true));
         assert!(win.try_find("history-total").is_none());
         assert!(win.try_find("app-row:/Fixture/Editor.app").is_none());
-        win.press("shift-tab", cx);
-        assert_eq!(win.find("history-60").focused(), Some(true));
-        win.press("enter", cx);
+        assert!(win.try_find("history-60").is_none());
         focus(win, "history-inspect", cx);
         win.press("enter", cx);
     })
@@ -235,6 +271,9 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
     cx.update_window(window, |_, win, cx| {
         win.render_frame(cx);
         assert!(win.find("history-gap").visible());
+        assert!(win.find("history-gap-time").visible());
+        assert_ne!(win.find("history-gap-time").value(), Some("—"));
+        assert!(win.find("history-gap-legend").visible());
         assert!(win.try_find("history-total").is_none());
         win.press("end", cx);
     })
@@ -268,7 +307,7 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
         assert_eq!(win.find("history-total").value(), Some("50%"));
         assert_eq!(
             win.find("history-leader:/Fixture/Browser.app").value(),
-            Some("3000 MB")
+            Some("3 GB")
         );
     })
     .unwrap();

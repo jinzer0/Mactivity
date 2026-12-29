@@ -27,7 +27,7 @@ impl MonitorSession {
                     delivery.send_failed = true;
                     continue;
                 };
-                let body = format!("지속 시간: {}초", event.duration.as_secs());
+                let body = format!("{}초 동안 높게 유지되었습니다.", event.duration.as_secs());
                 let notification = LocalNotification {
                     id,
                     title,
