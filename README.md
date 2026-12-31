@@ -42,3 +42,5 @@ Apple Silicon Mac만 지원합니다.
 | `Esc` | 과거 기록에서 실시간 화면으로 돌아가기 |
 | `⌘⇧M` | 미니 창 열기·닫기 |
 | `⌘,` | 설정 열기 |
+
+개발과 테스트 방법은 [개발자 안내](docs/development.md)와 [화면을 띄우지 않는 QA](docs/development.md#화면을-띄우지-않는-qa)를 참고하세요.

@@ -12,6 +12,8 @@ Mactivity는 시스템 자원 사용을 앱 단위로 이해하기 쉽게 만들
 
 ## TEST
 
+- Mactivity UI·시각 QA는 GPUI Headless로 진행한다. 동작은 `sh scripts/qa-ui.sh`, 픽셀 회귀는 `sh scripts/qa-visual.sh`, 한글이 포함된 화면 검토는 `cargo test --locked --test headless`를 사용한다. [검증 방법](docs/development.md#화면을-띄우지-않는-qa)을 참고한다.
+- 실제 macOS 창이 꼭 필요할 때만 Cua Driver를 설치해 대상 창에 백그라운드 입력을 보낸다. 사용자의 마우스와 키보드 포커스를 유지한다. 앱을 전면으로 가져오는 실행·단축키, 데스크톱 입력, foreground 재시도를 사용하지 않는다. 백그라운드에서 확인할 수 없는 동작은 미검증으로 보고한다.
 - Encode repeatable scenarios as automated tests at the lowest layer that proves the behavior. For UI flows, drive the production view with deterministic fixtures and assert observable outcomes.
 - When using TDD, verify before implementing that the intended test ran and failed at the expected assertion. Zero matching tests and build failures do not count as RED. Rerun the same test after the change. In a DAG, make verified RED a prerequisite for implementation.
 - Reuse the same repository tests, fixtures, and commands across implementation, integration, and independent review. Reviewers rerun them and check that the assertions prove the requirement rather than rewriting the scenario from scratch.

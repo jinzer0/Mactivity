@@ -14,7 +14,7 @@ mod storage;
 mod visibility_tests;
 mod visual;
 #[cfg(all(test, debug_assertions))]
-mod visual_regression;
+pub(crate) mod visual_regression;
 
 use crate::dashboard_model::{ClockError, DashboardSample, Resource, RingBand, Tab, WindowState};
 use crate::live::Interruption;
