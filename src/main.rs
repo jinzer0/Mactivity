@@ -605,7 +605,13 @@ fn launch_with_interval_persistence_probe(
     })
 }
 
+#[cfg(not(test))]
 fn main() -> ExitCode {
+    run_application()
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn run_application() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let mode = match Launch::parse(&args) {
         Some(mode) => mode,

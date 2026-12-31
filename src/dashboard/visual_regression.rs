@@ -20,7 +20,7 @@ use gpui_kit::{
     test::TestWindowExt,
 };
 use mactivity::{mac_status::LoginStatus, metrics::Stamp};
-use std::{fs, sync::Arc, time::Duration};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 
 // Allow minor channel rounding and isolated antialiasing differences. Keep the
 // budget absolute: even a single missing 8pt legend dot covers ~200 pixels at 2x.
@@ -29,9 +29,28 @@ const PIXEL_BUDGET: usize = 48;
 
 const THEMES: [(&str, ThemeMode); 2] = [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)];
 
-fn headless(mode: ThemeMode) -> HeadlessAppContext {
+// Baselines use fixed metrics. The standalone main-thread harness can also
+// render the same scenarios with macOS fonts, without changing the baselines.
+#[derive(Clone, Copy)]
+enum Output<'a> {
+    Baseline,
+    Screenshots(&'a Path),
+}
+
+#[allow(dead_code)] // Called only by the standalone tests/headless.rs target.
+pub(crate) fn capture(directory: &Path) {
+    let output = Output::Screenshots(directory);
+    overview(output);
+    destinations(output);
+    mini(output);
+}
+
+fn headless(mode: ThemeMode, output: Output<'_>) -> HeadlessAppContext {
     let mut cx = HeadlessAppContext::with_platform(
-        Arc::new(NoopTextSystem::new()),
+        match output {
+            Output::Baseline => Arc::new(NoopTextSystem::new()),
+            Output::Screenshots(_) => gpui_kit::platform::current_platform(true).text_system(),
+        },
         Arc::new(AllAssets),
         current_headless_renderer,
     );
@@ -74,6 +93,10 @@ fn dashboard(
 
 #[test]
 fn overview_matches_offscreen_pixels() {
+    overview(Output::Baseline);
+}
+
+fn overview(output: Output<'_>) {
     let mut failures = Vec::new();
     for (name, mode) in THEMES {
         for (viewport, kind) in [
@@ -81,7 +104,7 @@ fn overview_matches_offscreen_pixels() {
             ((720, 600), FixtureKind::Cpu40),
             ((1100, 900), FixtureKind::EighteenCores),
         ] {
-            let mut cx = headless(mode);
+            let mut cx = headless(mode, output);
             let (handle, view) = dashboard(&mut cx, viewport, None);
             let mut fixture = FixtureStream::new(kind);
             let start = cx.background_executor().now();
@@ -110,7 +133,7 @@ fn overview_matches_offscreen_pixels() {
             } else {
                 name.to_owned()
             };
-            failures.extend(compare(&mut cx, handle, (&prefix, viewport)));
+            failures.extend(check(output, &mut cx, handle, (&prefix, viewport)));
         }
     }
     assert_matches(&failures);
@@ -118,10 +141,14 @@ fn overview_matches_offscreen_pixels() {
 
 #[test]
 fn destinations_match_offscreen_pixels() {
+    destinations(Output::Baseline);
+}
+
+fn destinations(output: Output<'_>) {
     let mut failures = Vec::new();
     for (name, mode) in THEMES {
         for (viewport, destinations) in destinations::CASES {
-            let mut cx = headless(mode);
+            let mut cx = headless(mode, output);
             let (feed, publish) = LiveFeed::manual();
             let (handle, view) = dashboard(&mut cx, viewport, Some(&feed));
             cx.update(|cx| {
@@ -138,7 +165,7 @@ fn destinations_match_offscreen_pixels() {
             for destination in destinations {
                 destination.open(&mut cx, handle);
                 let prefix = format!("{}-{name}", destination.name());
-                failures.extend(compare(&mut cx, handle, (&prefix, viewport)));
+                failures.extend(check(output, &mut cx, handle, (&prefix, viewport)));
             }
         }
     }
@@ -147,9 +174,13 @@ fn destinations_match_offscreen_pixels() {
 
 #[test]
 fn mini_matches_offscreen_pixels() {
+    mini(Output::Baseline);
+}
+
+fn mini(output: Output<'_>) {
     let mut failures = Vec::new();
     for (name, mode) in THEMES {
-        let mut cx = headless(mode);
+        let mut cx = headless(mode, output);
         let (feed, publish) = LiveFeed::manual();
         let handle = cx.update(|cx| {
             let monitor = MonitorSession::bind(feed, None, cx);
@@ -182,7 +213,7 @@ fn mini_matches_offscreen_pixels() {
             })
             .expect("paint mini leader");
             let prefix = format!("mini-{lane}-{name}");
-            failures.extend(compare(&mut cx, handle, (&prefix, (340, 204))));
+            failures.extend(check(output, &mut cx, handle, (&prefix, (340, 204))));
         }
         cx.update(|cx| assert!(cx.global_mut::<MonitorSession>().finish()));
     }
@@ -196,7 +227,8 @@ fn assert_matches(failures: &[String]) {
     );
 }
 
-fn compare(
+fn check(
+    output: Output<'_>,
     cx: &mut HeadlessAppContext,
     handle: AnyWindowHandle,
     (name, (width, height)): (&str, (u16, u16)),
@@ -215,6 +247,14 @@ fn compare(
             .is_some(),
         "{path}: blank paint"
     );
+    if let Output::Screenshots(directory) = output {
+        assert!(
+            !cx.text_system().all_font_names().is_empty(),
+            "missing system fonts"
+        );
+        image.save(directory.join(file)).expect("save headless PNG");
+        return None;
+    }
     let bytes = fs::read(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
     let expected = Image::from_bytes(ImageFormat::Png, bytes)
         .to_image_data(cx.update(|cx| cx.svg_renderer()))
