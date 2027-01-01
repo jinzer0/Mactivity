@@ -2,17 +2,17 @@
 mod consent;
 mod menu;
 
-use super::visual::{Metrics, heading, hint};
-use crate::dashboard_model::Resource;
+use super::visual::{Metrics, heading, hint, panel, panel_title};
 use crate::runtime::MonitorSession;
 pub(crate) use consent::{ConsentChange, ConsentSettings};
+use gpui_kit::assets::IconName;
 use gpui_kit::base::{
     FocusTrapElement,
     motion::{Easing, Presence, Transition},
 };
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
-    button::{Button, ButtonVariants},
+    Disableable, Icon, Selectable, Sizable, WindowExt,
+    button::{Button, ButtonCustomVariant, ButtonGroup, ButtonVariants},
     dialog::{DialogEntrance, DialogFooter},
     h_flex,
     switch::Switch,
@@ -63,47 +63,22 @@ impl Choice {
         }
     }
 
-    fn content(&self, selected: bool) -> Div {
-        h_flex()
-            .w_full()
-            .justify_between()
-            .gap_2()
-            .child(self.display_label())
-            .child(
-                div()
-                    .size_4()
-                    .when(selected, |d| d.child(Icon::new(IconName::Check).size_4())),
-            )
-    }
-
-    fn button(&self, interval: SampleInterval, focus: &FocusHandle) -> Button {
-        let selected = self.interval == interval;
-        Button::new(self.id)
-            .ghost()
-            .w_full()
+    fn button(
+        &self,
+        m: Metrics,
+        interval: SampleInterval,
+        focus: &FocusHandle,
+        cx: &App,
+    ) -> Button {
+        segment(m, self.id, self.label, self.interval == interval, cx)
+            .flex_1()
+            .px_1()
             .track_focus(focus)
-            .selected(selected)
-            .map(|mut button| {
-                ChoiceAccessibility(&mut button).aria_selected(selected);
-                button
-            })
             .accessibility_label(self.display_label())
-            .child(self.content(selected))
     }
 
-    fn exit_row(&self, interval: SampleInterval, cx: &App) -> Div {
-        let selected = self.interval == interval;
-        h_flex()
-            .h_8()
-            .w_full()
-            .flex_shrink_0()
-            .px_2p5()
-            .text_sm()
-            .line_height(relative(1.25))
-            .text_color(cx.theme().secondary_foreground)
-            .rounded(cx.theme().radius)
-            .when(selected, |d| d.bg(cx.theme().tokens.secondary_active))
-            .child(self.content(selected))
+    fn exit_row(&self, m: Metrics, interval: SampleInterval) -> Div {
+        segment_preview(m, self.label, self.interval == interval).flex_1()
     }
 }
 
@@ -278,6 +253,7 @@ impl SettingsPanel {
             return;
         }
 
+        self.scroll.set_offset(Point::default());
         self.open = Some(OpenSettings {
             previous_focus: window.focused(cx).map(|focus| focus.downgrade()),
             clear: Rc::new(ClearConfirmation {
@@ -317,6 +293,7 @@ impl SettingsPanel {
                 choices: self.choices.clone(),
                 clear: Rc::clone(&open.clear),
                 on_event: Rc::new(on_event),
+                scroll: self.scroll.clone(),
             }),
         })
     }
@@ -329,6 +306,183 @@ struct SettingsControls {
     choices: [FocusHandle; CHOICES.len()],
     clear: Rc<ClearConfirmation>,
     on_event: SettingsHandler,
+    scroll: ScrollHandle,
+}
+
+impl SettingsControls {
+    fn reveal(&self, id: &'static str, child: impl IntoElement) -> RevealOnFocus {
+        RevealOnFocus {
+            id,
+            child: child.into_any_element(),
+            scroll: self.scroll.clone(),
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct RevealOnFocus {
+    id: &'static str,
+    child: AnyElement,
+    scroll: ScrollHandle,
+}
+
+struct RevealState {
+    focus: FocusHandle,
+    was_focused: Rc<Cell<bool>>,
+}
+
+impl RenderOnce for RevealOnFocus {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(
+            (ElementId::from("settings-reveal"), self.id),
+            cx,
+            |_, cx| RevealState {
+                focus: cx.focus_handle(),
+                was_focused: Rc::new(Cell::new(false)),
+            },
+        );
+        let state = state.read(cx);
+        let focus = state.focus.clone();
+        let was_focused = state.was_focused.clone();
+        let scroll = self.scroll;
+        // Reveal the newly focused row without pulling it back during wheel scrolling.
+        div()
+            .track_focus(&state.focus)
+            .on_children_prepainted(move |children, window, cx| {
+                let focused = focus.contains_focused(window, cx);
+                if was_focused.replace(focused) || !focused {
+                    return;
+                }
+                let Some(child) = children.first() else {
+                    return;
+                };
+                let target = child.dilate(px(3.));
+                let viewport = scroll.bounds();
+                let mut offset = scroll.offset();
+                if target.top() < viewport.top() {
+                    offset.y += viewport.top() - target.top();
+                } else if target.bottom() > viewport.bottom() {
+                    offset.y += viewport.bottom() - target.bottom();
+                } else {
+                    return;
+                }
+                let focus = focus.clone();
+                let scroll = scroll.clone();
+                window.defer(cx, move |window, cx| {
+                    if focus.contains_focused(window, cx) {
+                        scroll.set_offset(offset);
+                        window.refresh();
+                    }
+                });
+            })
+            .child(self.child)
+    }
+}
+
+fn section(m: Metrics, icon: IconName, title: &'static str) -> Div {
+    panel(m).gap_3().child(section_title(m, icon, title))
+}
+
+fn section_title(m: Metrics, icon: IconName, title: &'static str) -> impl IntoElement {
+    panel_title(m, icon, title)
+        .id(title)
+        .role(Role::Heading)
+        .aria_label(title)
+}
+
+fn segment_tray(m: Metrics) -> Div {
+    div().rounded(m.radius).bg(m.surface).p_0p5()
+}
+
+fn segment(m: Metrics, id: &'static str, label: &'static str, selected: bool, cx: &App) -> Button {
+    Button::new(id)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(if selected { m.text } else { m.muted })
+                .hover(m.track)
+                .hover_foreground(m.text)
+                .active(m.track),
+        )
+        .small()
+        .selected(selected)
+        .when(selected, |button| button.font_weight(FontWeight::SEMIBOLD))
+        .map(|mut button| {
+            ChoiceAccessibility(&mut button).aria_selected(selected);
+            button
+        })
+        .label(label)
+}
+
+fn segment_preview(m: Metrics, label: &'static str, selected: bool) -> Div {
+    h_flex()
+        .h_6()
+        .px_2()
+        .justify_center()
+        .text_sm()
+        .text_color(if selected { m.text } else { m.muted })
+        .when(selected, |segment| {
+            segment.bg(m.track).font_weight(FontWeight::SEMIBOLD)
+        })
+        .child(label)
+}
+
+fn setting_toggle(
+    m: Metrics,
+    controls: Option<&SettingsControls>,
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    disabled: bool,
+    event: impl Fn(bool) -> SettingsEvent + 'static,
+) -> Div {
+    let toggle = if let Some(controls) = controls {
+        let on_event = controls.on_event.clone();
+        controls
+            .reveal(
+                id,
+                Switch::new(id)
+                    .accessibility_label(label)
+                    .small()
+                    .color(m.accent)
+                    .checked(checked)
+                    .disabled(disabled)
+                    .on_change(move |value, window, cx| on_event(&event(*value), window, cx)),
+            )
+            .into_any_element()
+    } else {
+        // Match the native switch geometry while the overlay is paint-only.
+        h_flex()
+            .w(px(28.))
+            .h_4()
+            .p(px(2.))
+            .rounded_full()
+            .bg(if checked { m.accent } else { m.track })
+            .when(checked, |track| track.justify_end())
+            .opacity(if disabled { 0.5 } else { 1.0 })
+            .child(div().size_3().rounded_full().bg(m.surface))
+            .into_any_element()
+    };
+    h_flex()
+        .min_h_6()
+        .justify_between()
+        .gap_3()
+        .child(heading(label).text_sm())
+        .child(div().flex_shrink_0().child(toggle))
+}
+
+fn status(m: Metrics, id: &'static str, text: &'static str) -> impl IntoElement {
+    h_flex()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(text)
+        .test_support()
+        .items_start()
+        .gap_2()
+        .border_l_1()
+        .border_color(m.border)
+        .pl_2()
+        .child(Icon::new(IconName::Info).size_3().text_color(m.muted))
+        .child(hint(m, text).min_w_0())
 }
 
 #[derive(IntoElement)]
@@ -341,7 +495,7 @@ struct SettingsLayer {
 impl RenderOnce for SettingsLayer {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let presence = Presence::new("settings-fade", self.controls.is_some())
-            .transition(Transition::new(Duration::from_millis(140)).easing(Easing::EaseInOut))
+            .transition(Transition::new(Duration::from_millis(180)).easing(Easing::EaseInOut))
             .sample(window, cx);
         if !presence.should_render() {
             self.scroll.set_offset(Point::default());
@@ -352,135 +506,175 @@ impl RenderOnce for SettingsLayer {
         let interval = self.presentation.interval;
         let close = if let Some(controls) = &self.controls {
             let on_event = controls.on_event.clone();
-            Button::new("close-interval-settings")
-                .ghost()
-                .small()
-                .label("닫기")
-                .on_click(move |_, window, cx| on_event(&SettingsEvent::Dismiss, window, cx))
+            controls
+                .reveal(
+                    "close",
+                    Button::new("close-interval-settings")
+                        .outline()
+                        .small()
+                        .label("닫기")
+                        .on_click(move |_, window, cx| {
+                            on_event(&SettingsEvent::Dismiss, window, cx)
+                        }),
+                )
                 .into_any_element()
         } else {
             h_flex()
                 .h_6()
                 .flex_shrink_0()
+                .rounded(m.radius)
+                .border_1()
+                .border_color(m.border)
                 .px_2()
                 .text_sm()
                 .line_height(relative(1.25))
-                .text_color(cx.theme().secondary_foreground)
+                .text_color(m.text)
                 .child("닫기")
                 .into_any_element()
         };
-        let choices = v_flex()
-            .gap_1()
-            .p_3()
-            .rounded(m.radius)
-            .bg(m.surface)
+        let choices = if let Some(controls) = &self.controls {
+            let buttons = ButtonGroup::new("interval-segments").w_full().children(
+                CHOICES
+                    .iter()
+                    .zip(&controls.choices)
+                    .map(|(choice, focus)| {
+                        let focus = focus.clone();
+                        let on_event = controls.on_event.clone();
+                        let target = choice.interval;
+                        choice
+                            .button(m, interval, &focus, cx)
+                            .on_click(move |_, window, cx| {
+                                focus.focus(window, cx);
+                                on_event(&SettingsEvent::Select(target), window, cx);
+                            })
+                    }),
+            );
+            let focus_order = controls.choices.clone();
+            controls
+                .reveal(
+                    "intervals",
+                    segment_tray(m)
+                        .id("interval-choices")
+                        .role(Role::Group)
+                        .aria_label("갱신 간격")
+                        .on_key_down(move |event, window, cx| {
+                            if event.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            let Some(current) =
+                                focus_order.iter().position(|f| f.is_focused(window))
+                            else {
+                                return;
+                            };
+                            let last = focus_order.len() - 1;
+                            let next = match event.keystroke.key.as_str() {
+                                "left" | "up" => current.saturating_sub(1),
+                                "right" | "down" => (current + 1).min(last),
+                                "home" => 0,
+                                "end" => last,
+                                _ => return,
+                            };
+                            focus_order[next].focus(window, cx);
+                            cx.stop_propagation();
+                        })
+                        .child(buttons),
+                )
+                .into_any_element()
+        } else {
+            segment_tray(m)
+                .child(h_flex().children(CHOICES.iter().map(|choice| choice.exit_row(m, interval))))
+                .into_any_element()
+        };
+        const SENSOR_LABEL: &str = "온도·전력 추가 측정";
+        const SENSOR_RESET: &str = "앱을 종료하면 꺼집니다.";
+        let measurement = panel(m)
+            .gap_3()
             .child(
                 h_flex()
                     .justify_between()
                     .gap_2()
-                    .child(heading("갱신 간격"))
+                    .child(section_title(m, IconName::Activity, "측정"))
                     .child(close),
             )
-            .children(CHOICES.iter().enumerate().map(|(index, choice)| {
-                let Some(controls) = &self.controls else {
-                    return choice.exit_row(interval, cx).into_any_element();
-                };
-                let focus = controls.choices[index].clone();
-                let on_event = controls.on_event.clone();
-                let target = choice.interval;
-                choice
-                    .button(interval, &focus)
-                    .on_click(move |_, window, cx| {
-                        focus.focus(window, cx);
-                        on_event(&SettingsEvent::Select(target), window, cx);
-                    })
-                    .into_any_element()
-            }))
-            .when(self.presentation.save_failed, |d| {
-                let text = "갱신 간격을 저장하지 못했습니다.";
-                let message = hint(m, text);
-                d.child(if self.controls.is_some() {
-                    message
-                        .id("interval-save-error")
-                        .role(Role::Status)
-                        .aria_label(text)
-                        .test_support()
-                        .into_any_element()
-                } else {
-                    message.into_any_element()
-                })
-            });
-        let choices = if let Some(controls) = &self.controls {
-            let focus_order = controls.choices.clone();
-            choices
-                .id("interval-choices")
-                .role(Role::Group)
-                .aria_label("갱신 간격")
-                .on_key_down(move |event, window, cx| {
-                    if event.keystroke.modifiers.modified() {
-                        return;
-                    }
-                    let Some(current) = focus_order.iter().position(|f| f.is_focused(window))
-                    else {
-                        return;
-                    };
-                    let last = focus_order.len() - 1;
-                    let next = match event.keystroke.key.as_str() {
-                        "up" => current.saturating_sub(1),
-                        "down" => (current + 1).min(last),
-                        "home" => 0,
-                        "end" => last,
-                        _ => return,
-                    };
-                    focus_order[next].focus(window, cx);
-                    cx.stop_propagation();
-                })
-                .into_any_element()
-        } else {
-            choices.into_any_element()
-        };
-        const SENSOR_LABEL: &str = "온도·전력 추가 측정";
-        const SENSOR_RESET: &str = "앱을 종료하면 꺼집니다.";
-        let sensors = v_flex()
-            .gap_1()
-            .p_3()
-            .rounded(m.radius)
-            .bg(m.surface)
-            .child(if let Some(controls) = &self.controls {
-                let on_event = controls.on_event.clone();
-                Switch::new("advanced-sensors")
-                    .label(SENSOR_LABEL)
-                    .small()
-                    .color(m.trace(Resource::Cpu))
-                    .checked(self.presentation.advanced)
-                    .on_change(move |checked, window, cx| {
-                        on_event(&SettingsEvent::AdvancedSensors(*checked), window, cx);
-                    })
-                    .into_any_element()
-            } else {
-                div().text_sm().child(SENSOR_LABEL).into_any_element()
-            })
             .child(
-                hint(m, SENSOR_RESET)
-                    .id("advanced-sensors-reset")
-                    .role(Role::Label)
-                    .aria_label(SENSOR_RESET)
-                    .test_support(),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(heading("갱신 간격").text_sm())
+                            .child(hint(m, "기본 1초")),
+                    )
+                    .child(choices)
+                    .child(hint(m, "측정을 시작하는 목표 간격입니다. 실제 간격은 달라질 수 있습니다."))
+                    .when(self.presentation.save_failed, |section| {
+                        section.child(status(m, "interval-save-error", "갱신 간격을 저장하지 못했습니다."))
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(m.border)
+                    .pt_2()
+                    .child(setting_toggle(
+                        m,
+                        self.controls.as_ref(),
+                        "advanced-sensors",
+                        SENSOR_LABEL,
+                        self.presentation.advanced,
+                        false,
+                        SettingsEvent::AdvancedSensors,
+                    ))
+                    .child(hint(
+                        m,
+                        "온도, 현재 클럭, 추가 전력값을 읽습니다. 기기와 macOS 버전에 따라 일부 값을 읽지 못할 수 있습니다.",
+                    ))
+                    .child(
+                        hint(m, SENSOR_RESET)
+                            .id("advanced-sensors-reset")
+                            .role(Role::Label)
+                            .aria_label(SENSOR_RESET)
+                            .test_support(),
+                    ),
             );
+        let choices_and_menu = v_flex().min_w_0().gap_4().child(measurement).children(
+            self.presentation
+                .menu
+                .map(|menu| menu.render(m, self.controls.as_ref(), cx)),
+        );
+        let consent = self
+            .presentation
+            .consent
+            .map(|consent| consent.render(m, self.controls.as_ref()));
+        let wide = window.viewport_size().width >= window.rem_size() * 48.;
+        let sections = match consent {
+            Some(consent) if wide => h_flex()
+                .items_start()
+                .gap_5()
+                .child(choices_and_menu.flex_1())
+                .child(consent.flex_1().pl_5().border_l_1().border_color(m.border))
+                .into_any_element(),
+            consent => v_flex()
+                .gap_3()
+                .child(choices_and_menu)
+                .children(consent)
+                .into_any_element(),
+        };
         let content = v_flex()
-            .max_w_96()
-            .gap_3()
-            .p_4()
-            .child(choices)
-            .child(sensors)
-            .children(self.presentation.menu.map(|menu| {
-                menu.render(m, self.controls.as_ref().map(|controls| &controls.on_event))
-            }))
-            .children(
-                self.presentation
-                    .consent
-                    .map(|consent| consent.render(m, self.controls.as_ref())),
-            );
+            .w_full()
+            .max_w(rems(62.))
+            .mx_auto()
+            .py_3()
+            .px(if window.viewport_size().width >= window.rem_size() * 45. {
+                rems(1.5)
+            } else {
+                rems(0.75)
+            })
+            .when(wide, |content| content.px_7())
+            .child(sections);
+        let slide = px(8. * (1. - presence.progress));
         let layer = v_flex().absolute().inset_0().bg(m.background);
         if let Some(controls) = self.controls {
             layer
@@ -497,7 +691,7 @@ impl RenderOnce for SettingsLayer {
                 .on_action(move |_: &DismissSettings, window, cx| {
                     (controls.on_event)(&SettingsEvent::Dismiss, window, cx);
                 })
-                .child(content)
+                .child(content.relative().top(slide))
                 .focus_trap("interval-settings", &controls.scope)
                 .into_any_element()
         } else {
@@ -505,7 +699,7 @@ impl RenderOnce for SettingsLayer {
             layer
                 .opacity(presence.progress)
                 .overflow_y_hidden()
-                .child(content.relative().top(self.scroll.offset().y))
+                .child(content.relative().top(self.scroll.offset().y + slide))
                 .into_any_element()
         }
     }
@@ -515,9 +709,10 @@ impl RenderOnce for SettingsLayer {
 mod tests {
     use super::{Metrics, SettingsEvent, SettingsPanel, SettingsPresentation, ShowSettings};
     use gpui_kit::{
-        AnyWindowHandle, AppContext, Context, FocusHandle, InteractiveElement, IntoElement,
-        KeyBinding, ParentElement, Render, Styled, TestAppContext, Window,
-        component::button::Button, div, px, size, test::TestWindowExt,
+        AnyWindowHandle, AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
+        KeyBinding, ParentElement, Render, ScrollDelta, Styled, TestAppContext, Window,
+        WindowBounds, WindowOptions, component::button::Button, div, point, px, size,
+        test::TestWindowExt,
     };
     use mactivity::sampling::SampleInterval;
     use std::{cell::Cell, rc::Rc, time::Duration};
@@ -526,11 +721,13 @@ mod tests {
         settings: SettingsPanel,
         underlay: FocusHandle,
         clicks: Rc<Cell<usize>>,
+        consent: Option<super::ConsentSettings>,
+        interval: SampleInterval,
     }
 
     impl Render for Fixture {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let interval = SampleInterval::default();
+            let interval = self.interval;
             let clicks = Rc::clone(&self.clicks);
             div()
                 .relative()
@@ -546,19 +743,35 @@ mod tests {
                         .track_focus(&self.underlay)
                         .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
                 )
-                .children(self.settings.render(
-                    SettingsPresentation::new(Metrics::new(window, cx), interval, false),
-                    cx.listener(|this, event: &SettingsEvent, window, cx| {
-                        if let SettingsEvent::Dismiss = event {
-                            this.settings.close(&this.underlay, window, cx);
+                .children(
+                    self.settings.render(
+                        SettingsPresentation::new(Metrics::new(window, cx), interval, false)
+                            .with_consent(self.consent),
+                        cx.listener(|this, event: &SettingsEvent, window, cx| {
+                            match event {
+                                SettingsEvent::Select(interval) => this.interval = *interval,
+                                SettingsEvent::Dismiss => {
+                                    this.settings.close(&this.underlay, window, cx);
+                                }
+                                _ => return,
+                            }
                             cx.notify();
-                        }
-                    }),
-                ))
+                        }),
+                    ),
+                )
         }
     }
 
     fn open(cx: &mut TestAppContext, reduce_motion: bool) -> (AnyWindowHandle, Rc<Cell<usize>>) {
+        open_sized(cx, reduce_motion, size(px(480.), px(420.)), None)
+    }
+
+    fn open_sized(
+        cx: &mut TestAppContext,
+        reduce_motion: bool,
+        bounds: gpui_kit::Size<gpui_kit::Pixels>,
+        consent: Option<super::ConsentSettings>,
+    ) -> (AnyWindowHandle, Rc<Cell<usize>>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(reduce_motion);
@@ -566,16 +779,85 @@ mod tests {
             cx.bind_keys([KeyBinding::new("cmd-,", ShowSettings, None)]);
         });
         let clicks = Rc::new(Cell::new(0));
-        let window = cx.open_window(size(px(480.), px(420.)), |window, cx| {
-            let underlay = cx.focus_handle();
-            underlay.focus(window, cx);
-            Fixture {
-                settings: SettingsPanel::new(cx),
-                underlay,
-                clicks: Rc::clone(&clicks),
-            }
+        let (window, _) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        bounds,
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let underlay = cx.focus_handle();
+                        underlay.focus(window, cx);
+                        Fixture {
+                            settings: SettingsPanel::new(cx),
+                            underlay,
+                            clicks: Rc::clone(&clicks),
+                            consent,
+                            interval: SampleInterval::default(),
+                        }
+                    })
+                },
+            )
+            .unwrap()
         });
-        (window.into(), clicks)
+        (window, clicks)
+    }
+
+    #[gpui_kit::test]
+    fn settings_keyboard_reveals_recording_in_a_short_window(cx: &mut TestAppContext) {
+        let consent = super::ConsentSettings::new(
+            Ok(mactivity::mac_status::LoginStatus::Disabled),
+            false,
+            Some(false),
+        )
+        .with_alert(false, true, "");
+        let (handle, _) = open_sized(cx, true, size(px(350.), px(280.)), Some(consent));
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-,", cx);
+            let viewport = window.find("interval-settings").bounds();
+            let last_interval = window.find("interval-10000").bounds();
+            assert!(last_interval.right() <= viewport.right());
+            window.press("left", cx);
+            assert_eq!(window.find("interval-500").focused(), Some(true));
+            window.press("space", cx);
+            assert_eq!(window.find("interval-500").selected(), Some(true));
+            window.press("right", cx);
+            assert_eq!(window.find("interval-1000").focused(), Some(true));
+            for _ in 0..12 {
+                if window.find("record-spikes").focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
+            }
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let recording = window.find("record-spikes");
+            assert_eq!(recording.focused(), Some(true));
+            let viewport = window.find("interval-settings").bounds();
+            assert!(recording.bounds().top() >= viewport.top());
+            assert!(recording.bounds().bottom() <= viewport.bottom());
+
+            window.scroll(
+                "interval-settings",
+                ScrollDelta::Pixels(point(px(0.), viewport.size.height)),
+                cx,
+            );
+            window.render_frame(cx);
+            let recording = window.find("record-spikes");
+            assert_eq!(recording.focused(), Some(true));
+            assert!(recording.bounds().bottom() > viewport.bottom());
+
+            window.press("escape", cx);
+            assert_eq!(window.find("underlay").focused(), Some(true));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

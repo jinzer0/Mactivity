@@ -1,20 +1,21 @@
 use super::{
     DashboardView, ReturnToApp,
-    insight::{app_totals, measured_fact},
-    overview::resource_card,
+    insight::{app_totals, expose_selection, measured_fact},
+    overview::{resource_card, resource_detail_trend, temperature},
     visual::{
-        COLLECTION_HEIGHT, Metrics, TraceUnit, fact, heading, hint, horizontal_bar, logical_io,
-        measurement_text, megabytes, missing, number, percent, resource_percent, scalar, section,
-        trace, with_reason,
+        COLLECTION_HEIGHT, Metrics, RAIL_WIDTH, TraceUnit, app_mark, app_placeholder, fact,
+        heading, hint, horizontal_bar, logical_io, measurement_text, megabytes, missing, number,
+        panel, panel_title, percent, resource_percent, scalar, section, trace, with_reason,
     },
 };
 use crate::dashboard_model::{
-    ActivityPresentation, DashboardSample, ProcessSelection, Resource, TrendKey, WindowState,
-    current_value,
+    ActivityPresentation, AppPresentation, DashboardSample, ProcessSelection, Resource, TrendKey,
+    WindowState, current_value,
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon, IconName, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    Disableable, Icon, Selectable, Sizable,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     h_flex,
     input::Input,
     v_flex,
@@ -23,15 +24,25 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
     apps::Owner,
-    metrics::{Missing, Observation, ProcessId, Unit},
-    system::SensorScope,
+    metrics::{Missing, Observation, ProcessId},
 };
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 const APP_TRACE_HEIGHT: Rems = Rems(2.5);
+const PROCESS_COLLECTION_HEIGHT: Rems = Rems(15.);
 const DETAIL_TINT: Duration = Duration::from_millis(180);
 // Give both panes room for names and values after the navigation rail and page insets.
 const DETAIL_PANE_BASIS: Rems = Rems(20.);
+
+pub(super) fn inspector_stacked(window: &Window) -> bool {
+    // Two pane bases, the navigation rail, gap_4, and two px_7 page insets.
+    let side_by_side_width = RAIL_WIDTH.0 + 2. * DETAIL_PANE_BASIS.0 + 1. + 2. * 1.75;
+    window.viewport_size().width < window.rem_size() * side_by_side_width
+}
 
 pub(super) fn app_browsing_supported(resource: Resource, sample: &DashboardSample) -> bool {
     resource != Resource::Gpu
@@ -47,17 +58,6 @@ enum ProcessIssue {
     Exited(ProcessId),
     Unavailable,
 }
-
-// Button::selected paints the row but does not expose its selection to accessibility.
-struct ProcessButton<'a>(&'a mut Button);
-
-impl InteractiveElement for ProcessButton<'_> {
-    fn interactivity(&mut self) -> &mut Interactivity {
-        self.0.interactivity()
-    }
-}
-
-impl StatefulInteractiveElement for ProcessButton<'_> {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailCue {
@@ -136,6 +136,52 @@ impl DetailStatus {
 }
 
 impl DashboardView {
+    pub(super) fn displayed_apps<'a>(
+        &self,
+        resource: Resource,
+        sample: &'a DashboardSample,
+        query: &str,
+    ) -> Vec<&'a AppPresentation> {
+        let mut apps = self.state.rows(resource, sample, query);
+        apps.sort_by_key(|app| !matches!(app.owner(), Owner::App(_)));
+        apps
+    }
+
+    pub(super) fn reveal_stacked_detail(
+        &self,
+        bounds: &Rc<Cell<Bounds<Pixels>>>,
+        window: &Window,
+        cx: &App,
+    ) {
+        let Some(focus) = window.focused(cx).filter(|_| inspector_stacked(window)) else {
+            return;
+        };
+        let bounds = Rc::clone(bounds);
+        let scroll = self.scroll.clone();
+        // A link can open a different tab. Read the bounds after the page lays out.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, _| {
+                if !focus.is_focused(window) || !inspector_stacked(window) {
+                    return;
+                }
+                let viewport = scroll.bounds();
+                let target = bounds.get();
+                let bottom = target.bottom().min(target.top() + viewport.size.height);
+                let delta = if target.top() < viewport.top() {
+                    viewport.top() - target.top()
+                } else if bottom > viewport.bottom() {
+                    viewport.bottom() - bottom
+                } else {
+                    return;
+                };
+                let mut offset = scroll.offset();
+                offset.y += delta;
+                scroll.set_offset(offset);
+                window.refresh();
+            });
+        });
+    }
+
     pub(super) fn update_detail_feedback(
         &mut self,
         sample: Option<&DashboardSample>,
@@ -221,8 +267,8 @@ impl DashboardView {
         {
             return history;
         }
-        // The empty live card, cores and app list all assume the first
-        // measurement is pending. An interruption still allows history access.
+        // The live panels assume the first measurement is pending. An
+        // interruption still allows history access.
         if let Some(interruption) = self.interruption {
             let reason = match interruption {
                 crate::live::Interruption::Delayed(_) => Missing::Stale,
@@ -235,73 +281,110 @@ impl DashboardView {
             };
             let (label, _, text) = resource_percent(r, Observation::Missing(reason));
             return v_flex()
-                .gap_2()
-                .child(measured_fact(m, id, label, text))
+                .gap_3()
+                .child(panel(m).child(measured_fact(m, id, label, text)))
                 .children(history);
         }
-        let temperature_off = r == Resource::Cpu
-            && !self.advanced
-            && sample.is_some_and(|sample| match sample.system() {
-                Observation::Measured(native)
-                | Observation::Partial {
-                    subtotal: native, ..
-                } => native.system.sensors.iter().any(|reading| {
-                    reading.unit == Unit::Celsius
-                        && matches!(
-                            reading.scope,
-                            SensorScope::Cpu | SensorScope::Core(_) | SensorScope::Group(_)
-                        )
-                        && reading.value == Observation::Missing(Missing::Disabled)
-                }),
-                Observation::Missing(_) => false,
-            });
+        let heat = temperature(sample, r);
+        let temperature_off =
+            r != Resource::Ram && !self.advanced && heat == Observation::Missing(Missing::Disabled);
+        let temperature_status = match (r, heat) {
+            (Resource::Ram, _) | (_, Observation::Measured(_) | Observation::Partial { .. }) => {
+                None
+            }
+            (_, Observation::Missing(Missing::Disabled | Missing::Pending)) if self.advanced => {
+                Some("온도 측정 중")
+            }
+            (_, Observation::Missing(Missing::Disabled | Missing::Pending)) => None,
+            (_, Observation::Missing(Missing::PermissionDenied)) => {
+                Some("온도 센서 접근 권한 없음")
+            }
+            (_, Observation::Missing(_)) => Some("이 Mac에서 온도 센서를 읽을 수 없음"),
+        };
+        let (metric_scope, pending) = match r {
+            Resource::Cpu => ("전체 CPU 기준", "첫 앱별 CPU 측정을 기다리는 중"),
+            Resource::Gpu => ("GPU 실행 시간 (ms/s)", "첫 앱별 GPU 측정을 기다리는 중"),
+            Resource::Ram => ("메모리", "첫 앱별 메모리 측정을 기다리는 중"),
+        };
         let summary = v_flex()
-            .p_2()
-            .gap_2()
-            .border_1()
-            .rounded(m.radius)
-            .border_color(m.border)
-            .child(resource_card(
-                sample,
-                r,
-                false,
-                m.without_trace(history.is_some()),
-            ))
-            .when(temperature_off, |d| {
-                d.child(self.sensor_settings_route(
-                    m,
-                    "CPU 온도를 측정하려면 추가 측정을 켜세요.",
-                    cx,
-                ))
-            })
-            .children(history)
-            .when(r == Resource::Cpu, |d| d.child(self.cores(sample, m, cx)));
+            .gap_3()
+            .child(
+                resource_card(sample, r, m)
+                    .when(temperature_off, |card| {
+                        card.child(
+                            Button::new("enable-temperature")
+                                .outline()
+                                .small()
+                                .label("온도·전력 측정 켜기")
+                                .disabled(self.settings.is_open())
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.settings_event(
+                                        &super::SettingsEvent::AdvancedSensors(true),
+                                        win,
+                                        cx,
+                                    );
+                                })),
+                        )
+                    })
+                    .children(
+                        temperature_status
+                            .map(|text| browser_status(m, "temperature-status", text)),
+                    ),
+            )
+            .children(
+                sample
+                    .filter(|_| history.is_none())
+                    .map(|sample| resource_detail_trend(sample, r, m)),
+            )
+            .children(history);
         let Some(sample) = sample else {
             return v_flex()
                 .gap_4()
                 .child(summary)
-                .child(section(m, "앱별 사용량").child(hint(m, missing(Missing::Pending))));
+                .child(
+                    panel(m)
+                        .child(panel_title(m, IconName::LayoutGrid, "앱별 사용량"))
+                        .child(browser_status(m, "app-browser-status", pending)),
+                )
+                .when(r == Resource::Cpu, |d| d.child(self.cores(None, m, cx)));
         };
         if !app_browsing_supported(r, sample) {
-            return summary;
+            return summary.child(
+                panel(m)
+                    .child(panel_title(m, IconName::LayoutGrid, "앱별 사용량"))
+                    .child(browser_status(
+                        m,
+                        "app-browser-status",
+                        "앱·프로세스별 GPU 실행 시간 측정 미지원",
+                    )),
+            );
         }
         let query = self.search_for(r).read(cx).value();
-        let rows = self.state.rows(r, sample, &query);
+        let filtering = !query.trim().is_empty();
+        let rows = self.displayed_apps(r, sample, &query);
+        let first_background = rows.partition_point(|app| matches!(app.owner(), Owner::App(_)));
         let selected = self.state.selected_app(r);
         let app = selected.and_then(|owner| sample.app(owner));
+        let filtered_app = app.is_some_and(|app| filtering && !app.matches(&query));
+        let list_status = if let Some(reason) = sample.apps_reason() {
+            Some(if reason == Missing::Pending {
+                pending.into()
+            } else {
+                format!("앱별 사용량 {}", missing(reason))
+            })
+        } else if sample.apps().is_empty() {
+            Some("이번 측정에서 표시할 앱 없음".into())
+        } else if rows.is_empty() {
+            Some("검색 결과 없음 · 검색어를 변경하거나 지우세요".into())
+        } else {
+            None
+        };
         let motion_time = self
             .allows_motion(cx)
             .then(|| cx.background_executor().now());
         let cue = self.detail_feedback.at(r, motion_time);
-        let list_title = if r == Resource::Gpu {
-            "앱과 프로세스"
-        } else {
-            "앱별 사용량"
-        };
         let has_skipped_processes = sample.skipped().into_iter().any(|count| count != 0);
-        let list = v_flex()
-            .flex_1()
-            .when(!narrow, |d| d.flex_basis(DETAIL_PANE_BASIS))
+        let list = panel(m)
             .min_w_0()
             .gap_2()
             .child(
@@ -309,9 +392,9 @@ impl DashboardView {
                     .min_w_0()
                     .flex_wrap()
                     .justify_between()
-                    .gap_1()
-                    .child(heading(list_title))
-                    .when(r != Resource::Gpu, |d| d.child(self.app_sort(r, cx))),
+                    .gap_2()
+                    .child(panel_title(m, IconName::LayoutGrid, "앱별 사용량"))
+                    .when(r != Resource::Gpu, |d| d.child(self.app_sort(r, m, cx))),
             )
             .child(
                 Input::new(self.search_for(r))
@@ -321,6 +404,17 @@ impl DashboardView {
                     .accessibility_id("app-search")
                     .aria_label("앱, 프로세스 또는 PID 검색")
                     .prefix(Icon::new(IconName::Search).size_4()),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(m.border)
+                    .child(hint(m, "앱"))
+                    .child(hint(m, metric_scope).text_right()),
             )
             .when(has_skipped_processes, |d| {
                 const SKIP: &str = "일부 프로세스를 읽지 못했습니다";
@@ -332,24 +426,11 @@ impl DashboardView {
                         .test_support(),
                 )
             })
-            .when(rows.is_empty(), |d| {
-                d.child(hint(
-                    m,
-                    sample.apps_reason().map_or_else(
-                        || {
-                            if query.trim().is_empty() {
-                                "표시할 앱 없음".into()
-                            } else {
-                                "검색 결과 없음".into()
-                            }
-                        },
-                        missing,
-                    ),
-                ))
-            })
+            .children(list_status.map(|status| browser_status(m, "app-browser-status", status)))
             .child(
                 v_flex()
                     .id("app-rows")
+                    .gap_0p5()
                     .min_h_0()
                     .max_h(COLLECTION_HEIGHT)
                     .overflow_y_scroll()
@@ -372,7 +453,7 @@ impl DashboardView {
                         this.select_row(owners[index].clone(), false, window, cx);
                         cx.stop_propagation();
                     }))
-                    .children(rows.into_iter().filter_map(|app| {
+                    .children(rows.into_iter().enumerate().filter_map(|(index, app)| {
                         let owner = app.owner().clone();
                         let focus = self.rows.get(&owner)?;
                         let activity = app.activity();
@@ -384,13 +465,7 @@ impl DashboardView {
                         if pinned {
                             label.push_str(" · 맨 위에 고정됨");
                         }
-                        let button = Button::new(app_id(&owner))
-                            .ghost()
-                            .h_auto()
-                            .w_full()
-                            .px_2()
-                            .py_1()
-                            .min_w_0()
+                        let mut button = row_button(app_id(&owner), m, r, cx)
                             .track_focus(focus)
                             .selected(is_selected)
                             .accessibility_label(label)
@@ -399,8 +474,35 @@ impl DashboardView {
                                     .w_full()
                                     .min_w_0()
                                     .gap_1()
-                                    .child(row_heading(m, name, value))
-                                    .when(pinned, |d| d.child(hint(m, "맨 위에 고정됨")))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(if index < 64 || is_selected {
+                                                // Keep offscreen rows from churning the shared icon cache.
+                                                app_mark(&owner, name, px(18.), m)
+                                            } else {
+                                                app_placeholder(&owner, name, px(18.), m)
+                                            })
+                                            .when(pinned, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::Pin)
+                                                        .size_3()
+                                                        .flex_shrink_0()
+                                                        .text_color(m.muted),
+                                                )
+                                            })
+                                            .child(
+                                                row_heading(
+                                                    m,
+                                                    name,
+                                                    None,
+                                                    value,
+                                                    is_selected.then(|| m.trace(r)),
+                                                )
+                                                .flex_1(),
+                                            ),
+                                    )
                                     .when(r != Resource::Gpu, |d| {
                                         let value = activity.percent(r);
                                         if !is_selected {
@@ -416,106 +518,155 @@ impl DashboardView {
                             .on_click(cx.listener(move |this, _, win, cx| {
                                 this.select_row(owner.clone(), true, win, cx)
                             }));
-                        Some(button)
+                        expose_selection(&mut button, is_selected);
+                        Some(
+                            v_flex()
+                                .when(index == first_background, |row| {
+                                    row.child(
+                                        hint(m, "앱 외 프로세스")
+                                            .id("background-app-group")
+                                            .role(Role::Heading)
+                                            .aria_label("앱 외 프로세스")
+                                            .test_support()
+                                            .px_2()
+                                            .pt_2()
+                                            .pb_1(),
+                                    )
+                                })
+                                .child(button),
+                        )
                     })),
             );
         let inspector_label = app
-            .map_or("프로세스 상세", |a| owner_label(a.owner(), a.name()))
+            .map_or("앱 상세", |a| owner_label(a.owner(), a.name()))
             .to_owned();
         let title = tinted(
-            heading(inspector_label.clone()).truncate(),
-            m.trace(Resource::Cpu),
+            heading(inspector_label.clone()).min_w_0().truncate(),
+            m.trace(r),
             cue.filter(|_| app.is_some()),
             DetailCue::AppHeader,
         );
         let mut process_list = None;
-        let mut inspector = v_flex()
+        let mut inspector = panel(m)
             .id("process-inspector")
             .role(Role::Group)
             .aria_label(inspector_label)
             .test_support()
             .flex_1()
-            .when(!narrow, |d| d.flex_basis(DETAIL_PANE_BASIS))
-            .min_w_0()
-            .gap_2()
-            .p_3()
-            .rounded(m.radius)
-            .border_1()
+            .when(!narrow, |d| {
+                d.flex_basis(DETAIL_PANE_BASIS).pl_4().border_l_1()
+            })
+            .when(narrow, |d| d.border_t_1())
             .border_color(m.border)
-            .focus(move |s| s.border_color(m.focus))
+            .min_w_0()
             .track_focus(&self.inspector)
             .key_context("MactivityInspector")
             .on_action(cx.listener(|this, _: &ReturnToApp, win, cx| this.return_to_app(win, cx)))
             .child(
                 h_flex()
-                    .flex_wrap()
                     .justify_between()
                     .gap_2()
                     .min_w_0()
-                    .child(title)
+                    .child(h_flex().flex_1().min_w_0().gap_2().child(title))
                     .children(
                         app.filter(|app| {
                             r != Resource::Gpu && matches!(app.owner(), Owner::App(_))
                         })
-                        .map(|app| self.app_pin(app.owner(), cx)),
+                        .map(|app| self.app_pin(app.owner(), cx).flex_shrink_0()),
                     ),
             );
         if let Some(app) = app {
             let activity = app.activity();
-            inspector = inspector.child(app_totals(m, app, sample)).when(
-                activity.usage().gpu.value != Observation::Missing(mactivity::apps::APP_GPU)
-                    || r != Resource::Gpu,
-                |d| {
-                    d.child(div().id("app-resource-trend").test_support().child(trace(
+            inspector = inspector
+                .when(matches!(app.owner(), Owner::Unassigned), |d| {
+                    d.child(hint(m, "소속 앱을 확인하지 못한 프로세스의 합계입니다."))
+                })
+                .when(filtered_app, |d| {
+                    d.child(browser_status(
                         m,
-                        sample.timeline(&TrendKey::App(app.owner().clone(), r)),
-                        m.trace(r),
-                        APP_TRACE_HEIGHT,
-                        match r {
-                            Resource::Gpu => TraceUnit::MillisecondsPerSecond,
-                            Resource::Cpu | Resource::Ram => TraceUnit::Percent,
-                        },
-                    )))
-                },
-            );
+                        "app-selection-filtered",
+                        "검색 필터 적용 중 · 이전에 선택한 앱 표시",
+                    ))
+                })
+                .child(app_totals(m, r, app, sample))
+                .when(
+                    activity.usage().gpu.value != Observation::Missing(mactivity::apps::APP_GPU)
+                        || r != Resource::Gpu,
+                    |d| {
+                        d.child(div().id("app-resource-trend").test_support().child(trace(
+                            m,
+                            sample.timeline(&TrendKey::App(app.owner().clone(), r)),
+                            m.trace(r),
+                            APP_TRACE_HEIGHT,
+                            match r {
+                                Resource::Gpu => TraceUnit::MillisecondsPerSecond,
+                                Resource::Cpu | Resource::Ram => TraceUnit::Percent,
+                            },
+                        )))
+                    },
+                );
             let processes = self.state.processes(r, sample, &query);
-            if processes.is_empty() && !query.trim().is_empty() {
-                inspector = inspector.child(hint(m, "일치하는 프로세스 없음"));
-            }
             process_list = Some(
                 v_flex()
-                    .id("process-rows")
-                    .min_h_0()
-                    .max_h(COLLECTION_HEIGHT)
-                    .overflow_y_scroll()
-                    .children(processes.into_iter().map(|process| {
-                        let id = process.id();
-                        let name = process.name();
-                        let value = activity_metric(process.activity(), r, sample);
-                        let selected = self.state.selected_process(r) == Some(id);
-                        let row_id = format!("process-{}-{}", id.pid, id.start_unix_micros);
-                        let mut button = Button::new(row_id)
-                            .ghost()
-                            .h_auto()
-                            .w_full()
-                            .min_w_0()
+                    .gap_1()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(m.border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
                             .px_2()
-                            .py_1()
-                            .selected(selected)
-                            .accessibility_label(format!("{name} · PID {}", id.pid))
-                            .child(row_heading(m, name, value).w_full())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_detail_process(r, id, window, cx);
-                            }));
-                        if r != Resource::Gpu {
-                            ProcessButton(&mut button).aria_selected(selected);
-                        }
-                        button
-                    })),
+                            .child(heading("소속 프로세스").text_sm())
+                            .child(hint(m, format!("{}개", processes.len()))),
+                    )
+                    .when(processes.is_empty(), |d| {
+                        d.child(hint(
+                            m,
+                            if filtering {
+                                "현재 검색어와 일치하는 프로세스 없음"
+                            } else {
+                                "이번 측정에서 표시할 프로세스 없음"
+                            },
+                        ))
+                    })
+                    .child(
+                        v_flex()
+                            .id("process-rows")
+                            .gap_0p5()
+                            .min_h_0()
+                            .max_h(PROCESS_COLLECTION_HEIGHT)
+                            .overflow_y_scroll()
+                            .children(processes.into_iter().map(|process| {
+                                let id = process.id();
+                                let name = process.name();
+                                let value = activity_metric(process.activity(), r, sample);
+                                let selected = self.state.selected_process(r) == Some(id);
+                                let row_id = format!("process-{}-{}", id.pid, id.start_unix_micros);
+                                let mut button = row_button(row_id, m, r, cx)
+                                    .selected(selected)
+                                    .accessibility_label(format!("{name} · PID {}", id.pid))
+                                    .child(
+                                        row_heading(
+                                            m,
+                                            name,
+                                            Some(id.pid),
+                                            value,
+                                            selected.then(|| m.trace(r)),
+                                        )
+                                        .w_full(),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_detail_process(r, id, window, cx);
+                                    }));
+                                expose_selection(&mut button, selected);
+                                button
+                            })),
+                    ),
             );
         } else {
-            inspector = if let Some(reason) = sample.apps_reason() {
-                inspector.child(hint(m, missing(reason)))
+            inspector = if let (Some(reason), Some(_)) = (sample.apps_reason(), selected) {
+                inspector.child(hint(m, format!("선택한 앱의 측정 {}", missing(reason))))
             } else if selected.is_some() {
                 const APP_MISSING: &str = "선택한 앱을 찾을 수 없음";
                 inspector.child(
@@ -525,8 +676,13 @@ impl DashboardView {
                         .aria_label(APP_MISSING)
                         .test_support(),
                 )
+            } else if sample.apps().is_empty() {
+                inspector.child(hint(m, "앱이 목록에 나타나면 상세를 열 수 있습니다."))
             } else {
-                inspector.child(hint(m, "앱 선택"))
+                inspector.child(hint(
+                    m,
+                    "앱을 선택하면 합계와 소속 프로세스를 볼 수 있습니다.",
+                ))
             };
         }
         inspector = inspector
@@ -570,17 +726,44 @@ impl DashboardView {
                 }),
             })
             .children(process_list);
-        v_flex().gap_4().child(summary).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .min_w_0()
-                .gap_4()
-                .when(narrow, |d| d.flex_col().items_stretch())
-                .child(list)
-                .child(inspector),
-        )
+        let browser = v_flex()
+            .flex_1()
+            .when(!narrow, |d| d.flex_basis(DETAIL_PANE_BASIS))
+            .min_w_0()
+            .gap_4()
+            .child(list)
+            .when(r == Resource::Cpu && !narrow, |d| {
+                d.child(self.cores(Some(sample), m, cx))
+            });
+        v_flex()
+            .gap_4()
+            .child(summary)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .w_full()
+                    .min_w_0()
+                    .gap_4()
+                    .when(narrow, |d| {
+                        let browser = Rc::clone(&self.app_browser_bounds);
+                        let inspector = Rc::clone(&self.app_inspector_bounds);
+                        d.flex_col().items_stretch().on_children_prepainted(
+                            move |children, _, _| {
+                                if let [browser_bounds, inspector_bounds] = children.as_slice() {
+                                    browser.set(*browser_bounds);
+                                    inspector.set(*inspector_bounds);
+                                }
+                            },
+                        )
+                    })
+                    .when(!narrow, |d| d.flex_wrap())
+                    .child(browser)
+                    .child(inspector),
+            )
+            .when(r == Resource::Cpu && narrow, |d| {
+                d.child(self.cores(Some(sample), m, cx))
+            })
     }
 }
 
@@ -613,7 +796,7 @@ fn tinted(target: Div, color: Hsla, cue: Option<(DetailCue, f32)>, kind: DetailC
         )
 }
 
-// Same layout as fact(), but only the name/PID label can carry the selection tint.
+// The entry cue highlights the changing process identity.
 fn process_identity(
     m: Metrics,
     resource: Resource,
@@ -628,9 +811,10 @@ fn process_identity(
         .justify_between()
         .gap_x_3()
         .gap_y_1()
-        .py_1()
-        .border_b_1()
-        .border_color(m.border)
+        .py_1p5()
+        .px_2()
+        .rounded_md()
+        .bg(m.surface)
         .child(tinted(
             div().text_sm().child(identity),
             m.trace(resource),
@@ -683,6 +867,21 @@ fn process_status(label: String, body: Div) -> impl IntoElement {
         .test_support()
 }
 
+fn row_button(id: String, m: Metrics, resource: Resource, cx: &App) -> Button {
+    let accent = m.trace(resource);
+    Button::new(id)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .hover(accent.opacity(0.08))
+                .active(accent.opacity(0.18)),
+        )
+        .h_auto()
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .py_1p5()
+}
+
 fn app_id(owner: &Owner) -> String {
     match owner {
         Owner::App(identity) => format!("app-row:{}", identity.display()),
@@ -693,7 +892,7 @@ fn app_id(owner: &Owner) -> String {
 
 fn owner_label<'a>(owner: &Owner, name: &'a str) -> &'a str {
     match owner {
-        Owner::Unassigned => "기타 (소속 앱 미확인)",
+        Owner::Unassigned => "기타 프로세스",
         Owner::App(_) | Owner::System => name,
     }
 }
@@ -716,7 +915,26 @@ fn activity_metric<S>(
     }
 }
 
-fn row_heading(m: Metrics, name: &str, value: String) -> Div {
+fn browser_status(
+    m: Metrics,
+    id: &'static str,
+    label: impl Into<SharedString>,
+) -> impl IntoElement {
+    let label = label.into();
+    hint(m, label.clone())
+        .id(id)
+        .role(Role::Status)
+        .aria_label(label)
+        .test_support()
+}
+
+fn row_heading(
+    m: Metrics,
+    name: &str,
+    pid: Option<i32>,
+    value: String,
+    accent: Option<Hsla>,
+) -> Div {
     h_flex()
         .min_w_0()
         .gap_2()
@@ -725,6 +943,7 @@ fn row_heading(m: Metrics, name: &str, value: String) -> Div {
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                .text_sm()
                 .text_color(m.text)
                 .id("app-name")
                 .role(Role::Label)
@@ -732,9 +951,17 @@ fn row_heading(m: Metrics, name: &str, value: String) -> Div {
                 .test_support()
                 .child(name.to_owned()),
         )
+        .children(pid.map(|pid| {
+            hint(m, format!("PID {pid}"))
+                .flex_shrink_0()
+                .id("process-row-pid")
+                .test_support()
+        }))
         .child(
             number(value.clone())
                 .flex_shrink_0()
+                .text_sm()
+                .text_color(accent.unwrap_or(m.text))
                 .id("app-metric")
                 .role(Role::Label)
                 .aria_label(value)

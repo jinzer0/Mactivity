@@ -8,8 +8,12 @@ use super::{
 use crate::dashboard_model::{
     AppPresentation, DashboardSample, Resource, SortMode, current_value, missing_text,
 };
-use gpui_kit::component::{Icon, IconName, Selectable, Sizable, button::Button, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    Icon, Selectable, Sizable,
+    button::{Button, ButtonVariants},
+    h_flex, v_flex,
+};
 use gpui_kit::*;
 use mactivity::{apps::Owner, system::MemoryPressure};
 
@@ -27,60 +31,67 @@ impl InteractiveElement for ButtonSelection<'_> {
 
 impl StatefulInteractiveElement for ButtonSelection<'_> {}
 
-fn selection_button(id: &'static str, label: &'static str, selected: bool) -> Button {
-    let mut button = Button::new(id)
-        .outline()
-        .xsmall()
-        .selected(selected)
-        .accessibility_label(label)
-        .child(
-            h_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .size_4()
-                        .when(selected, |d| d.child(Icon::new(IconName::Check).size_4())),
-                )
-                .child(label),
-        );
-    ButtonSelection(&mut button).aria_selected(selected);
-    button
+pub(super) fn expose_selection(button: &mut Button, selected: bool) {
+    ButtonSelection(button).aria_selected(selected);
 }
 
 impl DashboardView {
-    pub(super) fn app_sort(&self, resource: Resource, cx: &mut Context<Self>) -> Div {
+    pub(super) fn app_sort(&self, resource: Resource, m: Metrics, cx: &mut Context<Self>) -> Div {
         let current = self.state.sort_mode(resource);
-        h_flex().flex_wrap().gap_1().children(
-            [
-                (SortMode::Fixed, "app-sort-fixed", "목록 순서 유지"),
-                (SortMode::Usage, "app-sort-usage", "사용량순"),
-                (SortMode::Name, "app-sort-name", "이름순"),
-            ]
-            .map(|(mode, id, label)| {
-                selection_button(id, label, current == mode).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.state.set_sort_mode(resource, mode);
-                        this.app_scroll.set_offset(Point::default());
-                        cx.notify();
-                    },
-                ))
-            }),
-        )
+        h_flex()
+            .flex_wrap()
+            .gap_0p5()
+            .p_0p5()
+            .rounded_md()
+            .bg(m.track)
+            .children(
+                [
+                    (
+                        SortMode::Fixed,
+                        "app-sort-fixed",
+                        "기존 순서",
+                        "목록 순서 유지",
+                    ),
+                    (SortMode::Usage, "app-sort-usage", "사용량순", "사용량순"),
+                    (SortMode::Name, "app-sort-name", "이름순", "이름순"),
+                ]
+                .map(|(mode, id, label, description)| {
+                    let selected = current == mode;
+                    let mut button = Button::new(id)
+                        .ghost()
+                        .xsmall()
+                        .selected(selected)
+                        .label(label)
+                        .accessibility_label(description)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.set_sort_mode(resource, mode);
+                            this.app_scroll.set_offset(Point::default());
+                            cx.notify();
+                        }));
+                    expose_selection(&mut button, selected);
+                    button
+                }),
+            )
     }
 
     pub(super) fn app_pin(&self, owner: &Owner, cx: &mut Context<Self>) -> Button {
         let owner = owner.clone();
         let pinned = self.state.is_pinned(&owner);
-        selection_button(
-            "app-pin",
-            if pinned {
-                "맨 위 고정 해제"
-            } else {
-                "맨 위에 고정"
-            },
-            pinned,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
+        let label = if pinned {
+            "맨 위 고정 해제"
+        } else {
+            "맨 위에 고정"
+        };
+        let mut button = Button::new("app-pin")
+            .outline()
+            .xsmall()
+            .selected(pinned)
+            .icon(Icon::new(IconName::Pin).size_3())
+            .label(if pinned { "고정 해제" } else { "고정" })
+            .tooltip(label)
+            .accessibility_label(label);
+        expose_selection(&mut button, pinned);
+        button.on_click(cx.listener(move |this, _, _, cx| {
             if this.state.is_pinned(&owner) {
                 this.state.unpin(&owner);
             } else {
@@ -91,7 +102,12 @@ impl DashboardView {
     }
 }
 
-pub(super) fn app_totals(m: Metrics, app: &AppPresentation, sample: &DashboardSample) -> Div {
+pub(super) fn app_totals(
+    m: Metrics,
+    resource: Resource,
+    app: &AppPresentation,
+    sample: &DashboardSample,
+) -> Div {
     use mactivity::metrics::Observation;
     let activity = app.activity();
     let usage = activity.usage();
@@ -100,31 +116,72 @@ pub(super) fn app_totals(m: Metrics, app: &AppPresentation, sample: &DashboardSa
     let memory = current_value(&usage.footprint, stamp);
     let read = current_value(&usage.read, stamp);
     let write = current_value(&usage.written, stamp);
-    let states = [
-        cpu.map(|_| ()),
-        memory.map(|_| ()),
-        read.map(|_| ()),
-        write.map(|_| ()),
-    ];
-    let shared = match states[0] {
-        Observation::Partial { reason, .. } if states.iter().all(|s| *s == states[0]) => {
-            Some(reason)
-        }
-        _ => None,
-    };
     let rate = |value| match value {
         Observation::Measured(n) | Observation::Partial { subtotal: n, .. } => {
             transfer_rate(Observation::Measured(n))
         }
         Observation::Missing(_) => "—".into(),
     };
+    let cpu = (
+        "app-total-cpu",
+        "CPU",
+        measurement_text(cpu, percent),
+        cpu.map(|_| ()),
+    );
+    let memory = (
+        "app-total-memory",
+        "메모리",
+        measurement_text(memory, megabytes),
+        memory.map(|_| ()),
+    );
+    let primary = match resource {
+        Resource::Gpu => Some((
+            "app-total-gpu",
+            "GPU 실행 시간",
+            activity.text(resource),
+            activity.value(resource).map(|_| ()),
+        )),
+        Resource::Cpu | Resource::Ram => None,
+    };
+    let primary_state = primary.as_ref().map(|(_, _, _, state)| *state);
+    let (first, second) = if resource == Resource::Ram {
+        (memory, cpu)
+    } else {
+        (cpu, memory)
+    };
+    let other_totals = [
+        first,
+        second,
+        ("app-total-read", "읽기", rate(read), read.map(|_| ())),
+        ("app-total-write", "쓰기", rate(write), write.map(|_| ())),
+    ];
+    let shared = match other_totals[0].3 {
+        Observation::Partial { reason, .. }
+            if other_totals
+                .iter()
+                .map(|(_, _, _, state)| *state)
+                .chain(primary_state)
+                .all(|state| state == other_totals[0].3) =>
+        {
+            Some(reason)
+        }
+        _ => None,
+    };
+    let total_label = match app.owner() {
+        Owner::App(_) => "소속 프로세스 합계",
+        Owner::System => "시스템 프로세스 합계",
+        Owner::Unassigned => "소속 미확인 프로세스 합계",
+    };
     v_flex()
-        .gap_1()
+        .gap_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(m.border)
         .child(
             h_flex()
                 .flex_wrap()
                 .gap_2()
-                .child(hint(m, "앱 합계").font_weight(FontWeight::SEMIBOLD))
+                .child(hint(m, total_label).font_weight(FontWeight::SEMIBOLD))
                 .children(shared.map(|reason| {
                     let status = format!("일부 측정 · {}", missing_text(reason));
                     hint(m, status.clone())
@@ -135,35 +192,33 @@ pub(super) fn app_totals(m: Metrics, app: &AppPresentation, sample: &DashboardSa
                 })),
         )
         .child(
-            h_flex().flex_wrap().gap_x_3().gap_y_1().children(
-                [
-                    ("app-total-cpu", "CPU", measurement_text(cpu, percent)),
-                    (
-                        "app-total-memory",
-                        "메모리",
-                        measurement_text(memory, megabytes),
-                    ),
-                    ("app-total-read", "읽기", rate(read)),
-                    ("app-total-write", "쓰기", rate(write)),
-                ]
-                .into_iter()
-                .zip(states)
-                .map(|((id, label, text), state)| {
-                    let value = with_reason(state, text.clone());
-                    let visible = if shared.is_some() {
-                        text
-                    } else {
-                        value.clone()
-                    };
-                    h_flex()
-                        .min_w_0()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(hint(m, label))
-                        .child(measured_value(number(visible).text_xs(), id, label, value))
-                }),
+            h_flex().flex_wrap().gap_x_4().gap_y_2().children(
+                primary
+                    .into_iter()
+                    .chain(other_totals)
+                    .map(|(id, label, text, state)| {
+                        let value = with_reason(state, text.clone());
+                        let visible = if shared.is_some() {
+                            text
+                        } else {
+                            value.clone()
+                        };
+                        metric_cell(m, label, measured_value(number(visible), id, label, value))
+                    }),
             ),
         )
+}
+
+pub(super) fn metric_cell(
+    m: Metrics,
+    label: impl Into<SharedString>,
+    value: impl IntoElement,
+) -> Div {
+    v_flex()
+        .min_w_0()
+        .gap_1()
+        .child(hint(m, label))
+        .child(div().text_sm().line_height(relative(1.2)).child(value))
 }
 
 pub(super) fn cpu_duration(m: Metrics, sample: Option<&DashboardSample>) -> Option<Div> {

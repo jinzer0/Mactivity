@@ -5,11 +5,13 @@ use crate::{
     dashboard::{
         insight::{measured_fact, measured_value, pressure_text},
         visual::{
-            Metrics, hint, megabytes, memory_capacity, number, percent, resource_percent, section,
+            Metrics, hint, megabytes, memory_capacity, number, panel, panel_title, percent,
+            resource_percent,
         },
     },
     dashboard_model::{LeaderStatus, history::HistoricalRanking, missing_text},
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Sizable,
     button::{Button, ButtonVariants},
@@ -49,7 +51,7 @@ impl FrozenTimeAxis {
             _ => None,
         };
         let gap = match (&i.selection, i.query.target) {
-            (Some(Selection::Gap), Target::Cursor(at)) => Some(at),
+            (Some(Selection::Empty | Selection::Gap), Target::Cursor(at)) => Some(at),
             _ => None,
         };
         Self {
@@ -80,15 +82,37 @@ impl RenderOnce for FrozenTimeAxis {
         let recorded_end = recorded.get().or(self.recorded_end);
         recorded.set(recorded_end);
         let end = recorded_end.or(*estimated);
-        let at = |offset| {
+        let local_at = |offset| {
             end.and_then(|end| end.checked_sub(offset))
                 .and_then(local_time)
-                .map(time_of_day)
-                .unwrap_or_else(|| "—".into())
         };
+        let at = |offset| local_at(offset).map_or_else(|| "—".into(), time_of_day);
+        let crosses_midnight = local_at(self.span)
+            .zip(local_at(Duration::ZERO))
+            .is_some_and(|(start, end)| {
+                (start.tm_year, start.tm_yday) != (end.tm_year, end.tm_yday)
+            });
         let marker = |id, label, offset| {
             let time = at(offset);
-            measured_value(hint(m, format!("{label} {time}")), id, label, time)
+            let time = match local_at(offset).filter(|_| crosses_midnight) {
+                Some(local) => format!("{}월 {}일 {time}", local.tm_mon + 1, local.tm_mday),
+                None => time,
+            };
+            measured_value(
+                number(time.clone()).text_xs().text_color(m.muted),
+                id,
+                label,
+                time,
+            )
+        };
+        let time_basis = if recorded_end.is_none() && end.is_some() {
+            "현지 시각 (추정)"
+        } else {
+            "현지 시각"
+        };
+        let axis_label = match local_at(Duration::ZERO).filter(|_| !crosses_midnight) {
+            Some(local) => format!("{}월 {}일 · {time_basis}", local.tm_mon + 1, local.tm_mday),
+            None => time_basis.into(),
         };
         v_flex()
             .min_w_0()
@@ -99,21 +123,14 @@ impl RenderOnce for FrozenTimeAxis {
                     .justify_between()
                     .gap_2()
                     .child(marker("history-start", "시작", self.span))
+                    .child(hint(m, axis_label))
                     .child(marker("history-end", "끝", Duration::ZERO)),
             )
-            .child(hint(
-                m,
-                if recorded_end.is_none() && end.is_some() {
-                    "0–100% · 현지 시각 (추정)"
-                } else {
-                    "0–100% · 현지 시각"
-                },
-            ))
             .child(
-                hint(m, "선이 비어 있는 구간은 기록 없음")
+                hint(m, "0–100% · 빈 구간에는 측정값이 없습니다")
                     .id("history-gap-legend")
                     .role(Role::Label)
-                    .aria_label("선이 비어 있는 구간은 기록 없음")
+                    .aria_label("빈 구간에는 측정값이 없습니다")
                     .test_support(),
             )
             .children(self.gap.map(|gap| {
@@ -138,7 +155,7 @@ impl DashboardView {
             None => ("history-loading", "기록 불러오는 중"),
             Some(Selection::Gap) => ("history-gap", "해당 시점의 기록 없음"),
             Some(Selection::Empty) => ("history-empty", "선택한 기간에 기록 없음"),
-            Some(Selection::Expired) => ("history-expired", "기록 만료"),
+            Some(Selection::Expired) => ("history-expired", "선택한 상세 기록이 만료되었습니다"),
             Some(Selection::InvalidRange) => ("history-error", "기록 조회 실패"),
             Some(Selection::Found { sample, at, .. }) => {
                 let resource = i.query.resource;
@@ -165,28 +182,53 @@ impl DashboardView {
                             .test_support()
                             .into_any_element()
                     }
-                    Observation::Measured(_) | Observation::Partial { .. } => {
-                        measured_fact(m, "history-total", label, text).into_any_element()
-                    }
+                    Observation::Measured(_) | Observation::Partial { .. } => v_flex()
+                        .gap_1()
+                        .child(hint(m, label))
+                        .child(measured_value(
+                            number(text.clone())
+                                .text_2xl()
+                                .line_height(relative(1.1))
+                                .text_color(m.trace(resource)),
+                            "history-total",
+                            label,
+                            text,
+                        ))
+                        .into_any_element(),
                 };
                 let skipped = sample.skipped();
-                return section(m, "선택한 시점")
-                    .child(measured_fact(m, "history-time", "시각", clock))
-                    .child(usage)
-                    .when(resource == Resource::Ram, |d| {
-                        d.child(measured_fact(
-                            m,
-                            "history-memory-pressure",
-                            "메모리 압력",
-                            pressure_text(sample.pressure().value),
-                        ))
-                        .child(measured_fact(
-                            m,
-                            "history-memory-capacity",
-                            "사용량 / 전체 용량",
-                            memory_capacity(sample.used_bytes(), sample.physical_bytes()),
-                        ))
-                    })
+                return v_flex()
+                    .gap_3()
+                    .child(
+                        panel(m)
+                            .child(panel_title(m, IconName::Gauge, "선택한 시점의 측정값"))
+                            .child(
+                                h_flex()
+                                    .gap_4()
+                                    .flex_wrap()
+                                    .child(usage)
+                                    .child(snapshot_fact(m, "history-time", "측정 시각", clock))
+                                    .when(resource == Resource::Ram, |d| {
+                                        d.child(snapshot_fact(
+                                            m,
+                                            "history-memory-pressure",
+                                            "메모리 압력",
+                                            pressure_text(sample.pressure().value),
+                                        ))
+                                        .child(
+                                            snapshot_fact(
+                                                m,
+                                                "history-memory-capacity",
+                                                "사용량 / 전체 용량",
+                                                memory_capacity(
+                                                    sample.used_bytes(),
+                                                    sample.physical_bytes(),
+                                                ),
+                                            ),
+                                        )
+                                    }),
+                            ),
+                    )
                     .child(match resource {
                         Resource::Cpu => self.historical_leaders(
                             resource,
@@ -208,7 +250,7 @@ impl DashboardView {
                     });
             }
         };
-        v_flex().child(
+        panel(m).child(
             hint(m, status.1)
                 .id(status.0)
                 .role(Role::Status)
@@ -247,7 +289,13 @@ impl DashboardView {
                 Some(format!("앱 사용량 — · {}", missing_text(reason)))
             }
         };
-        section(m, "측정된 사용량이 높은 앱")
+        panel(m)
+            .gap_1()
+            .child(panel_title(
+                m,
+                IconName::ListOrdered,
+                "당시 측정된 사용량이 높은 앱",
+            ))
             .children(status.map(|text| hint(m, text)))
             .children(ranking.leaders.iter().filter_map(|entry| {
                 let Owner::App(path) = &entry.app.owner else {
@@ -261,37 +309,73 @@ impl DashboardView {
                     .is_some_and(|sample| sample.app(&owner).is_some());
                 Some(
                     h_flex()
+                        .min_w_0()
                         .gap_2()
-                        .flex_wrap()
+                        .border_t_1()
+                        .border_color(m.border)
+                        .py_1()
                         .child(
-                            number(format!("{name} · {value}"))
-                                .text_sm()
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap_2()
                                 .id(format!("history-leader:{}", path.display()))
                                 .role(Role::Label)
                                 .aria_label(name.clone())
-                                .aria_value(value)
-                                .test_support(),
+                                .aria_value(value.clone())
+                                .test_support()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_sm()
+                                        .truncate()
+                                        .child(name.clone()),
+                                )
+                                .child(number(value).flex_shrink_0().text_sm()),
                         )
-                        .when(present, |row| {
-                            row.child(
-                                Button::new(format!("history-open:{}", path.display()))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("현재 사용량 보기")
-                                    .accessibility_label(format!("{name} · 현재 사용량 보기"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if this.sample().is_some_and(|s| s.app(&owner).is_some()) {
-                                            this.navigate_to_owner(
-                                                resource,
-                                                owner.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            )
-                        }),
+                        .child(
+                            h_flex()
+                                .w(rems(8.))
+                                .h_6()
+                                .flex_shrink_0()
+                                .justify_end()
+                                .when(present, |cell| {
+                                    cell.child(
+                                        Button::new(format!("history-open:{}", path.display()))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(IconName::ArrowUpRight)
+                                            .label("현재 사용량 보기")
+                                            .accessibility_label(format!(
+                                                "{name} · 현재 사용량 보기"
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this
+                                                    .sample()
+                                                    .is_some_and(|s| s.app(&owner).is_some())
+                                                {
+                                                    this.navigate_to_owner(
+                                                        resource,
+                                                        owner.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                    )
+                                }),
+                        ),
                 )
             }))
     }
+}
+
+fn snapshot_fact(m: Metrics, id: &'static str, label: &'static str, value: String) -> Div {
+    v_flex().gap_1().child(hint(m, label)).child(measured_value(
+        number(value.clone()).text_base(),
+        id,
+        label,
+        value,
+    ))
 }

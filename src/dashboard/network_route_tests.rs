@@ -4,7 +4,7 @@ use crate::{
     dashboard_model::{DashboardSample, DashboardStream, ProducerFrame},
     fixtures::{FixtureKind, FixtureStep, FixtureStream},
 };
-use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+use gpui_kit::{AppContext, TestAppContext, px, size, test::TestWindowExt};
 use mactivity::{
     apps::{AppGroup, AppSnapshot, Usage},
     metrics::{Missing, Observation, Stamp},
@@ -18,6 +18,7 @@ use std::{
 #[gpui_kit::test]
 fn app_network_omits_unsupported_section_across_route_switch(cx: &mut TestAppContext) {
     let (handle, view, mut fixture, at) = open(cx);
+    cx.simulate_window_resize(handle, size(px(720.), px(900.)));
     publish(cx, &view, &mut fixture, at);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -27,14 +28,32 @@ fn app_network_omits_unsupported_section_across_route_switch(cx: &mut TestAppCon
             0,
             "unsupported app rates must not repeat per app"
         );
-        assert!(
-            window.try_find("app-network-status").is_none(),
-            "uniformly unsupported app rates must not take up a section"
-        );
+        let status = window.find("app-network-status");
+        assert_eq!(status.label(), Some("앱별 전송 속도 · 미지원"));
         assert!(window.try_find("app-network-rates").is_none());
         let route = window.find("network-default-interface");
         assert_eq!(route.value(), Some("fixture-en0"));
         assert_eq!(route.label(), Some("USB Ethernet"));
+        let connection = window.within("network-primary");
+        for (id, label, expected) in [
+            ("network-receive", "다운로드", "2.00 MB/s"),
+            ("network-send", "업로드", "0.50 MB/s"),
+        ] {
+            let rate = connection.find(id);
+            assert_eq!(rate.label(), Some(label));
+            assert_eq!(rate.value(), Some(expected));
+        }
+        let download = connection.find("network-receive").bounds();
+        let upload = connection.find("network-send").bounds();
+        assert_eq!(download.top(), upload.top());
+        assert!(download.right() < upload.left());
+        let traces = connection.find_all("trace");
+        assert_eq!(traces.len(), 2);
+        let [received, sent] = [&traces[0], &traces[1]].map(|trace| trace.bounds());
+        assert_eq!(received.top(), sent.top());
+        assert!(received.top() > upload.bottom());
+        assert_eq!(received.left(), download.left());
+        assert_eq!(sent.left(), upload.left());
     })
     .unwrap();
 
@@ -54,6 +73,17 @@ fn app_network_omits_unsupported_section_across_route_switch(cx: &mut TestAppCon
                 .visible()
         );
         assert!(window.try_find("app-network-rates").is_none());
+    })
+    .unwrap();
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("network-route-highlight").is_none());
+        assert_eq!(
+            window.find("network-default-interface").value(),
+            Some("fixture-en1")
+        );
     })
     .unwrap();
 }
@@ -157,6 +187,17 @@ fn app_network_keeps_rates_and_charts_when_support_is_mixed(cx: &mut TestAppCont
 }
 
 fn snapshot(stamp: Stamp, route: Observation<String>) -> DashboardSample {
+    snapshot_with_network(
+        stamp,
+        NetworkSelection {
+            default: route,
+            detail: Vec::new(),
+            display_names: Default::default(),
+        },
+    )
+}
+
+fn snapshot_with_network(stamp: Stamp, network: NetworkSelection) -> DashboardSample {
     let sample = FixtureStream::new(FixtureKind::Cpu40)
         .sample(stamp)
         .unwrap();
@@ -166,11 +207,7 @@ fn snapshot(stamp: Stamp, route: Observation<String>) -> DashboardSample {
     let native = NativeSample {
         system: base.system.clone(),
         volumes: select_volumes(&base.volumes.detail),
-        network: NetworkSelection {
-            default: route,
-            detail: Vec::new(),
-            display_names: Default::default(),
-        },
+        network,
         transfers: Vec::new(),
         started: stamp,
         finished: stamp,
@@ -195,8 +232,72 @@ fn en0_without_display_metadata_does_not_claim_a_connection_type(cx: &mut TestAp
         window.render_frame(cx);
         window.press("cmd-6", cx);
         let route = window.find("network-default-interface");
-        assert_eq!(route.label(), Some("기본 연결"));
+        assert_eq!(route.label(), Some("기본 물리 연결"));
         assert_eq!(route.value(), Some("en0"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unverified_primary_connection_displays_unavailable_reason(cx: &mut TestAppContext) {
+    let (handle, view, _, at) = open(cx);
+    let sample = snapshot(
+        Stamp { at, epoch: 1 },
+        Observation::Missing(Missing::Unavailable),
+    );
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.update_snapshot(Arc::new(Ok(sample)), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("cmd-6", cx);
+        let primary = window.within("network-primary");
+        assert_eq!(
+            primary.find("network-default-interface").value(),
+            Some("기본 물리 연결을 확인할 수 없음")
+        );
+        assert!(primary.find_all("network-receive").is_empty());
+        assert!(primary.find_all("network-send").is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn virtual_interface_stays_in_the_list_when_the_physical_route_is_unverified(
+    cx: &mut TestAppContext,
+) {
+    use mactivity::system::{Interface, InterfaceKind, select_network};
+
+    let (handle, view, _, at) = open(cx);
+    let network = select_network(&[Interface {
+        id: "utun0".into(),
+        kind: InterfaceKind::Tunnel,
+        active: true,
+        default_route: true,
+        underlying: None,
+    }]);
+    let sample = snapshot_with_network(Stamp { at, epoch: 1 }, network);
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.update_snapshot(Arc::new(Ok(sample)), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("cmd-6", cx);
+        let primary = window.within("network-primary");
+        assert_eq!(
+            primary.find("network-default-interface").value(),
+            Some("기본 물리 연결을 확인할 수 없음")
+        );
+        assert!(primary.find_all("network-receive").is_empty());
+        assert!(window.try_find("network-route-highlight").is_none());
+        let virtual_connection = window.within("transfer-utun0");
+        for id in ["network-receive", "network-send"] {
+            assert_eq!(virtual_connection.find(id).value(), Some("— · 측정 불가"));
+        }
     })
     .unwrap();
 }

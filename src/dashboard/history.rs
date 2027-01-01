@@ -31,6 +31,7 @@ gpui_kit::actions!(
     mactivity_history,
     [
         ExitHistory,
+        CollapseSpikeSummaries,
         PreviousSample,
         NextSample,
         FirstSample,
@@ -39,6 +40,7 @@ gpui_kit::actions!(
 );
 
 const KEY_CONTEXT: &str = "MactivityHistory";
+const SPIKE_KEY_CONTEXT: &str = "MactivitySpikeSummaries";
 
 fn local_time(time: SystemTime) -> Option<libc::tm> {
     let seconds = time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
@@ -84,6 +86,7 @@ pub(super) struct History {
     chart: FocusHandle,
     toggle: FocusHandle,
     peak: FocusHandle,
+    spikes: FocusHandle,
     ranges: [FocusHandle; 2],
     bounds: Rc<Cell<Bounds<Pixels>>>,
     spikes_open: bool,
@@ -99,6 +102,7 @@ impl History {
             chart: cx.focus_handle(),
             toggle: cx.focus_handle().tab_stop(true),
             peak: cx.focus_handle().tab_stop(true),
+            spikes: cx.focus_handle().tab_stop(true),
             ranges: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             bounds: Rc::default(),
             spikes_open: false,
@@ -109,6 +113,7 @@ impl History {
     pub(super) fn bind_keys(cx: &mut App) {
         cx.bind_keys([
             KeyBinding::new("escape", ExitHistory, Some(KEY_CONTEXT)),
+            KeyBinding::new("escape", CollapseSpikeSummaries, Some(SPIKE_KEY_CONTEXT)),
             KeyBinding::new("left", PreviousSample, Some(KEY_CONTEXT)),
             KeyBinding::new("right", NextSample, Some(KEY_CONTEXT)),
             KeyBinding::new("home", FirstSample, Some(KEY_CONTEXT)),
@@ -123,6 +128,10 @@ impl History {
     pub(super) fn clear(&mut self) {
         self.spikes_open = false;
         self.alert_expired = false;
+        self.close_inspection();
+    }
+
+    fn close_inspection(&mut self) {
         self.expiry = None;
         if self.inspection.take().is_some()
             && let Some(session) = &self.session

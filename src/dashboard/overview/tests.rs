@@ -82,27 +82,28 @@ fn ram_capacity_ring_is_independent_of_memory_pressure(cx: &mut TestAppContext) 
 }
 
 #[test]
-fn memory_sizes_use_compact_decimal_units_without_hiding_zero_or_gaps() {
+fn memory_sizes_match_macos_without_hiding_zero_or_gaps() {
     use super::super::visual::{megabytes, memory_capacity};
     use Observation::{Measured, Missing as Gap};
 
     for (bytes, expected) in [
         (0, "0 MB"),
-        (125_500_000, "125.5 MB"),
-        (1_250_000_000, "1.2 GB"),
+        (263 << 19, "131.5 MB"),
+        (5 << 28, "1.2 GB"),
+        (51_539_607_552, "48 GB"),
     ] {
         assert_eq!(megabytes(bytes), expected);
     }
     assert_eq!(
-        memory_capacity(Measured(125_500_000), Measured(16_000_000_000)),
-        "125.5 MB / 16 GB"
+        memory_capacity(Measured(263 << 19), Measured(16 << 30)),
+        "131.5 MB / 16 GB"
     );
     assert_eq!(
-        memory_capacity(Measured(0), Measured(16_000_000_000)),
+        memory_capacity(Measured(0), Measured(16 << 30)),
         "0 MB / 16 GB"
     );
     assert_eq!(
-        memory_capacity(Gap(Missing::Unavailable), Measured(16_000_000_000)),
+        memory_capacity(Gap(Missing::Unavailable), Measured(16 << 30)),
         "— · 측정 불가 / 16 GB"
     );
 }
@@ -265,7 +266,7 @@ fn power_loading_ends_on_missing_data_or_clock_failure(cx: &mut TestAppContext) 
         (
             Some(fixture.sample_in(&mut stream, next)),
             "어댑터 → Mac · 어댑터 → 배터리",
-            "어댑터 → Mac · 어댑터 → 배터리 · Mac 소비전력 29 W · 어댑터 입력 52 W · 배터리 충전 17 W",
+            "어댑터 → Mac · 어댑터 → 배터리 · 배터리 75% · 충전 중 · Mac 소비전력 29 W · 어댑터 DC 입력 52 W · 배터리 충전 17 W",
             ["52.0 W", "29.0 W", "17.0 W"],
         ),
     ] {
@@ -316,6 +317,46 @@ fn power_loading_ends_on_missing_data_or_clock_failure(cx: &mut TestAppContext) 
                 assert!(window.try_find("network-default-interface").is_none());
             }
             window.press("cmd-5", cx);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn power_charge_level_renders_for_real_zero_and_hides_when_unavailable(cx: &mut TestAppContext) {
+    use Observation::{Measured, Missing as Gap};
+
+    let (handle, view, mut fixture, at) = open(cx);
+    let mut stream = DashboardStream::default();
+    for (second, (present, level, shows_bar)) in [
+        (true, Measured(75.), true),
+        (true, Measured(0.), true),
+        (true, Gap(Missing::Unavailable), false),
+        (false, Measured(75.), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stamp = Stamp {
+            at: at + Duration::from_secs(second as u64),
+            epoch: 1,
+        };
+        let frame = fixture.sample(stamp).unwrap();
+        let mut power = frame.power().unwrap().raw().clone();
+        power.status.present = Measured(present);
+        power.status.percent = level;
+        let sample = Arc::new(stream.present(ProducerFrame::new(stamp).with_power(power)));
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(sample, cx)));
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-5", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .try_find("power-charge-level")
+                    .is_some_and(|bar| bar.visible()),
+                shows_bar,
+                "battery present: {present}, charge: {level:?}"
+            );
         })
         .unwrap();
     }

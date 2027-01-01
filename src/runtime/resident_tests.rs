@@ -119,12 +119,14 @@ fn diagnosis_resident_windows(cx: &mut TestAppContext) {
     });
     drive(cx, mini, |window, _| {
         assert_eq!(window.find("mini-cpu").value(), Some("40%"));
+        assert_eq!(window.find("mini-cpu").label(), Some("Mac 전체 CPU 사용률"));
         assert_eq!(window.find("mini-ram").value(), Some("50%"));
+        assert_eq!(window.find("mini-ram").label(), Some("Mac 전체 RAM 사용률"));
         let leader = window.find("mini-cpu-leader:/Fixture/Browser.app");
         assert!(leader.visible());
         assert_eq!(
-            leader.label().unwrap().split('·').nth(2).map(str::trim),
-            Some("24%")
+            leader.label(),
+            Some("CPU 앱 1위 · Browser · 24% · 앱 상세 열기")
         );
     });
     drive(cx, first, |window, _| window.remove_window());
@@ -178,9 +180,16 @@ fn diagnosis_resident_windows(cx: &mut TestAppContext) {
     menu.shows("RAM 51%", None, true);
     drive(cx, mini, |window, cx| {
         let leader = "mini-cpu-leader:/Fixture/Editor.app";
+        let ram_leader = "mini-ram-leader:/Fixture/Browser.app";
         let label = window.find(leader).label().unwrap().to_owned();
         assert_eq!(label.split('·').nth(2).map(str::trim), Some("32%"));
-        window.click(leader, cx);
+        window.press("tab", cx);
+        assert_eq!(window.find(leader).focused(), Some(true));
+        window.press("tab", cx);
+        assert_eq!(window.find(ram_leader).focused(), Some(true));
+        window.press("shift-tab", cx);
+        assert_eq!(window.find(leader).focused(), Some(true));
+        window.press("enter", cx);
     });
     let reopened = cx.update(|cx| {
         assert_eq!(cx.windows().len(), 2);

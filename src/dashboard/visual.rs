@@ -6,14 +6,16 @@ use crate::dashboard_model::{
     ActivityPresentation, DashboardSample, Resource, RingBand, RingPresentation, Timeline,
     TrendKey, current_value, missing_text,
 };
-use gpui_kit::component::{ActiveTheme, Colorize, h_flex, v_flex};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme, Colorize, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mactivity::{
+    apps::Owner,
     metrics::{Missing, Observation, Stamp},
-    system::{NativeSample, TransferSample, TransferScope, decimal_megabytes_per_second},
+    system::{NativeSample, TransferSample, TransferScope},
 };
-use std::f32::consts::TAU;
+use std::sync::OnceLock;
 
 mod measurement;
 use measurement::transfer_axis_range;
@@ -22,23 +24,25 @@ use measurement::transfer_axis_range;
 mod transfer_qa_tests;
 pub(super) use measurement::{
     measurement_text, memory_capacity, memory_size, memory_size as megabytes, observed, percent,
-    resource_percent,
+    resource_percent, transfer_rate,
 };
 
 pub(super) const RAIL_WIDTH: Rems = Rems(10.);
 pub(super) const COLLECTION_HEIGHT: Rems = Rems(20.);
 const TRANSFER_TRACE_HEIGHT: Rems = Rems(3.);
 const STACK_WIDTH: f32 = 54.;
-const INSPECTOR_STACK_WIDTH: f32 = 43.;
-const RING_DIAMETER: Rems = Rems(7.);
-const RING_STROKE: Pixels = px(5.);
+const HINT_SIZE: Rems = Rems(0.8125);
 const TRACE_STROKE: Pixels = px(1.5);
 const TRACE_DOT: Pixels = px(3.);
-const ARC_RESOLUTION: f32 = 96.;
 
 #[derive(Clone, Copy)]
 pub(super) struct Metrics {
     pub compact: bool,
+    pub dark: bool,
+    pub accent: Hsla,
+    pub network: Hsla,
+    pub storage: Hsla,
+    pub power: Hsla,
     pub super_core: Hsla,
     pub background: Hsla,
     pub text: Hsla,
@@ -58,51 +62,55 @@ pub(super) struct Metrics {
     pub(super) power_recovery: Option<f32>,
     traces: [Hsla; 3],
     rings: [MetricMotion; 3],
-    hide_trace: bool,
 }
 
 impl Metrics {
     pub fn new(window: &Window, cx: &App) -> Self {
         let t = cx.theme();
         let dark = t.is_dark();
-        let accent = t.chart_bullish.mix_oklab(t.cyan, 0.78);
-        let paper = t
-            .background
-            .mix_oklab(t.blue, if dark { 0.90 } else { 0.99 });
+        let accent = t.blue;
+        let cpu = t.chart_bullish.mix_oklab(t.cyan, 0.65);
+        let ram = t.magenta.mix_oklab(t.blue, 0.54);
+        let network = t.cyan.mix_oklab(t.blue, 0.77);
+        let storage = t.blue.mix_oklab(t.magenta, 0.77);
+        let power = t.yellow.mix_oklab(t.chart_bearish, 0.78);
+        let canvas = if dark {
+            t.background.mix_oklab(t.muted, 0.55)
+        } else {
+            t.background
+        };
+        let surface = t.muted.mix_oklab(canvas, if dark { 0.35 } else { 0.64 });
         Self {
             compact: window.viewport_size().height < window.rem_size() * 51.,
+            dark,
+            accent,
+            network: if dark { network } else { network.darken(0.13) },
+            storage,
+            power: if dark { power } else { power.darken(0.22) },
             super_core: t.blue.mix_oklab(t.magenta, 0.56),
-            background: paper,
+            background: canvas,
             text: t.foreground,
-            muted: t.muted_foreground,
-            rail: t.sidebar.mix_oklab(accent, if dark { 0.88 } else { 0.95 }),
+            muted: t.muted_foreground.mix_oklab(t.foreground, 0.75),
+            rail: t.sidebar,
             rail_text: t.sidebar_foreground,
-            surface: t.muted.mix_oklab(accent, 0.94),
-            border: t
-                .border
-                .mix_oklab(t.foreground, if dark { 0.90 } else { 0.95 }),
+            surface,
+            border: t.border,
             track: t.muted,
-            grid: t.chart_grid,
-            focus: t.ring,
+            grid: t.chart_grid.mix_oklab(accent, 0.9),
+            focus: accent,
             radius: t.radius,
-            normal: t.green.mix_oklab(accent, 0.58),
+            normal: t.green.mix_oklab(cpu, 0.58),
             caution: if dark {
                 t.yellow
             } else {
                 t.yellow.darken(0.28)
             },
             high: t.red,
-            consumption_trace: t.chart_bearish,
+            consumption_trace: if dark { t.cyan } else { t.cyan.darken(0.25) },
             power_recovery: None,
-            traces: [accent, t.blue, t.muted_foreground],
+            traces: [cpu, accent, ram],
             rings: [MetricMotion::default(); 3],
-            hide_trace: false,
         }
-    }
-
-    pub(super) fn without_trace(mut self, hidden: bool) -> Self {
-        self.hide_trace = hidden;
-        self
     }
 
     pub(super) fn with_motion(mut self, window: &Window, cx: &App, view: &DashboardView) -> Self {
@@ -131,10 +139,6 @@ impl Metrics {
         window.viewport_size().width < window.rem_size() * STACK_WIDTH
     }
 
-    pub fn inspector_stacked(self, window: &Window) -> bool {
-        window.viewport_size().width < window.rem_size() * INSPECTOR_STACK_WIDTH
-    }
-
     pub fn trace(self, r: Resource) -> Hsla {
         match r {
             Resource::Cpu => self.traces[0],
@@ -159,8 +163,8 @@ pub(super) fn title(text: &'static str) -> impl IntoElement {
         .role(Role::Heading)
         .aria_label(text)
         .test_support()
-        .text_3xl()
-        .line_height(relative(1.1))
+        .text_2xl()
+        .line_height(relative(1.2))
         .font_weight(FontWeight::BOLD)
         .child(text)
 }
@@ -172,17 +176,68 @@ pub(super) fn heading(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+pub(super) fn app_mark(owner: &Owner, name: &str, edge: Pixels, m: Metrics) -> AnyElement {
+    let fallback = app_placeholder(owner, name, edge, m);
+    super::app_icons::app_icon(owner, edge, || fallback)
+}
+
+pub(super) fn app_placeholder(owner: &Owner, name: &str, edge: Pixels, m: Metrics) -> AnyElement {
+    if matches!(owner, Owner::App(_))
+        && let Some(initial) = name.chars().find(|character| character.is_alphanumeric())
+    {
+        return h_flex()
+            .size(edge)
+            .flex_shrink_0()
+            .justify_center()
+            .rounded_md()
+            .bg(m.track)
+            .text_color(m.muted)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(initial.to_uppercase().to_string())
+            .into_any_element();
+    }
+    Icon::new(match owner {
+        Owner::App(_) => IconName::LayoutGrid,
+        Owner::System => IconName::Settings2,
+        Owner::Unassigned => IconName::Layers,
+    })
+    .size(edge)
+    .flex_shrink_0()
+    .text_color(m.muted)
+    .into_any_element()
+}
+
+pub(super) fn panel(m: Metrics) -> Div {
+    v_flex()
+        .min_w_0()
+        .gap_2()
+        .py_2()
+        .when(!m.compact, |panel| panel.py_3().gap_3())
+}
+
+pub(super) fn panel_title(m: Metrics, icon: IconName, label: impl Into<SharedString>) -> Div {
+    h_flex()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .child(Icon::new(icon).size_4().flex_shrink_0().text_color(m.muted))
+        .child(heading(label))
+}
+
 pub(super) fn hint(m: Metrics, text: impl Into<SharedString>) -> Div {
     div()
-        .text_xs()
-        .line_height(relative(1.2))
+        .text_size(HINT_SIZE)
+        .line_height(relative(1.125))
         .text_color(m.muted)
         .child(text.into())
 }
 
 pub(super) fn number(text: impl Into<SharedString>) -> Div {
+    static FIGURES: OnceLock<FontFeatures> = OnceLock::new();
+    let figures = FIGURES.get_or_init(|| FontFeatures(vec![("tnum".into(), 1)].into()));
     div()
-        .font_family("Menlo")
+        .font_features(figures.clone())
         .font_weight(FontWeight::SEMIBOLD)
         .child(text.into())
 }
@@ -222,20 +277,6 @@ pub(super) fn fact_with_value(
         .child(value)
 }
 
-pub(super) fn compact_fact(
-    m: Metrics,
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-) -> Div {
-    h_flex()
-        .min_w_0()
-        .flex_wrap()
-        .justify_between()
-        .gap_x_1()
-        .child(hint(m, label))
-        .child(number(value).text_xs().line_height(relative(1.2)))
-}
-
 pub(super) fn scalar(value: Observation<f64>) -> Option<f64> {
     match value {
         Observation::Measured(v) | Observation::Partial { subtotal: v, .. } if v.is_finite() => {
@@ -271,10 +312,6 @@ pub(super) fn system(sample: Option<&DashboardSample>) -> Observation<&NativeSam
     )
 }
 
-pub(super) fn transfer_rate(bytes: Observation<f64>) -> String {
-    quantity(decimal_megabytes_per_second(bytes), 2, " MB/s")
-}
-
 pub(super) fn logical_io<S>(m: Metrics, activity: &ActivityPresentation<S>, stamp: Stamp) -> Div {
     let usage = activity.usage();
     h_flex().gap_x_3().gap_y_1().flex_wrap().children(
@@ -294,6 +331,13 @@ pub(super) fn transfer(
     data: Option<&TransferSample>,
     sample: Option<&DashboardSample>,
 ) -> impl IntoElement {
+    let network = matches!(scope, TransferScope::Interface(_));
+    let primary = network && title.is_none();
+    let colors = if network {
+        [m.network, m.trace(Resource::Gpu)]
+    } else {
+        [m.storage; 2]
+    };
     let (name, rows) = match &scope {
         TransferScope::Interface(id) => (
             id.clone(),
@@ -321,42 +365,120 @@ pub(super) fn transfer(
         .map(|bytes| (bytes * 1e-6) as f32)
         .reduce(f32::max)
         .map(|peak| (0., peak.max(0.)));
-    v_flex()
+    let card = v_flex()
         .id(format!("transfer-{name}"))
-        .gap_2()
-        .py_2()
-        .border_b_1()
         .border_color(m.border)
-        .children(title.map(heading))
-        .children(rows.into_iter().zip(timelines).enumerate().map(
-            |(i, ((row_id, label, id), timeline))| {
-                let rate = data.map(|t| if i == 0 { &t.incoming } else { &t.outgoing });
-                let current = transfer_rate(match (rate, sample) {
-                    (Some(reading), Some(s)) => current_value(reading, s.stamp()),
-                    _ => Observation::Missing(Missing::Unavailable),
+        .when(primary, |d| d.gap_4())
+        .when(network && !primary, |d| d.gap_2().pt_3().border_t_1())
+        .when(!network, |d| d.gap_2().py_2().border_b_1())
+        .children(title.map(heading));
+    let direction = |i: usize| {
+        Icon::new(if i == 0 {
+            IconName::ArrowDown
+        } else {
+            IconName::ArrowUp
+        })
+        .size_4()
+        .text_color(colors[i])
+    };
+    let rate = |i: usize, label: &'static str, id: String| {
+        let reading = data.map(|t| if i == 0 { &t.incoming } else { &t.outgoing });
+        let current = transfer_rate(match (reading, sample) {
+            (Some(reading), Some(s)) => current_value(reading, s.stamp()),
+            _ => Observation::Missing(Missing::Unavailable),
+        });
+        let value = if network {
+            let (rate, state) = current
+                .split_once(" · ")
+                .map_or((current.as_str(), None), |(rate, state)| {
+                    (rate, Some(state))
                 });
-                let current_fact = fact(m, label, current.clone())
-                    .id(id)
-                    .role(Role::Label)
-                    .aria_label(label)
-                    .aria_value(current)
-                    .test_support();
+            let rate = number(rate.to_owned())
+                .when(primary, |d| d.text_2xl().line_height(relative(1.1)))
+                .when(!primary, |d| d.text_base());
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(h_flex().gap_2().child(direction(i)).child(hint(m, label)))
+                .child(rate)
+                .children(state.map(|state| hint(m, state.to_owned())))
+        } else {
+            fact(m, label, current.clone())
+        };
+        value
+            .id(id)
+            .role(Role::Label)
+            .aria_label(label)
+            .aria_value(current)
+            .test_support()
+    };
+    let chart = |i: usize, timeline| {
+        trace_with_extent(
+            m,
+            timeline,
+            colors[i],
+            TRANSFER_TRACE_HEIGHT,
+            TraceUnit::MegabytesPerSecond,
+            pair_extent,
+        )
+    };
+    if network {
+        return card
+            .child(
                 v_flex()
-                    .id(row_id)
-                    .gap_1()
-                    .child(current_fact)
-                    .children(timeline.map(|timeline| {
-                        trace_with_extent(
-                            m,
-                            timeline,
-                            m.trace(Resource::Cpu),
-                            TRANSFER_TRACE_HEIGHT,
-                            TraceUnit::MegabytesPerSecond,
-                            pair_extent,
-                        )
-                    }))
-            },
-        ))
+                    .gap_2()
+                    .when(primary, |d| d.child(heading("현재 전송 속도").text_sm()))
+                    .child(
+                        h_flex().items_stretch().gap_3().children(
+                            rows.iter()
+                                .enumerate()
+                                .map(|(i, (_, label, id))| rate(i, label, id.clone())),
+                        ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .when(primary, |d| {
+                        d.pt_3()
+                            .border_t_1()
+                            .border_color(m.border)
+                            .child(heading("최근 전송 기록").text_sm())
+                    })
+                    .child(h_flex().items_start().gap_3().children(
+                        rows.into_iter().zip(timelines).enumerate().filter_map(
+                            |(i, ((row_id, label, _), timeline))| {
+                                timeline.map(|timeline| {
+                                    v_flex()
+                                        .id(row_id)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .when(primary, |d| {
+                                            d.child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .child(direction(i))
+                                                    .child(hint(m, label)),
+                                            )
+                                        })
+                                        .child(chart(i, timeline))
+                                })
+                            },
+                        ),
+                    )),
+            );
+    }
+    card.children(rows.into_iter().zip(timelines).enumerate().map(
+        |(i, ((row_id, label, id), timeline))| {
+            v_flex()
+                .id(row_id)
+                .gap_1()
+                .child(rate(i, label, id))
+                .children(timeline.map(|timeline| chart(i, timeline)))
+        },
+    ))
 }
 
 pub(super) fn horizontal_bar(m: Metrics, value: Observation<f64>, color: Hsla) -> Div {
@@ -393,10 +515,11 @@ pub(super) fn recovered(value: Div, opacity: f32) -> Div {
     })
 }
 
-pub(super) fn ring(
+pub(super) fn resource_meter(
     m: Metrics,
     resource: Resource,
     reading: Option<&RingPresentation>,
+    headline: Option<AnyElement>,
 ) -> impl IntoElement {
     let name = tab_name(resource_tab(resource));
     let id = match resource {
@@ -407,87 +530,76 @@ pub(super) fn ring(
     let text = reading.map_or_else(|| "—".into(), RingPresentation::text);
     let band = reading.map_or(RingBand::Unavailable, RingPresentation::band);
     let motion = m.ring_motion(resource, reading);
-    let (label, color) = match (resource, band) {
-        (Resource::Ram, RingBand::Unavailable) => {
-            (format!("{name} 용량 사용률 {text} · 측정값 없음"), m.border)
-        }
-        (Resource::Ram, _) => (format!("{name} 용량 사용률 {text}"), m.trace(resource)),
-        (_, band) => {
-            let status = match band {
-                RingBand::Normal => "정상",
-                RingBand::Caution => "주의",
-                RingBand::High => "높음",
-                RingBand::Unavailable => "측정값 없음",
-            };
-            (format!("{name} {text} · {status}"), m.band(band))
-        }
+    let status = match band {
+        RingBand::Normal => "정상",
+        RingBand::Caution => "주의",
+        RingBand::High => "높음",
+        RingBand::Unavailable => "측정값 없음",
     };
-    div()
-        .id(id)
-        .role(Role::Group)
-        .aria_label(label)
+    let label = match resource {
+        Resource::Ram if band == RingBand::Unavailable => {
+            format!("{name} 용량 사용률 {text} · {status}")
+        }
+        Resource::Ram => format!("{name} 용량 사용률 {text}"),
+        _ => format!("{name} {text} · {status}"),
+    };
+    let color = match (resource, band) {
+        (_, RingBand::Unavailable) => m.border,
+        (Resource::Ram, _) | (_, RingBand::Normal) => m.trace(resource),
+        (_, band) => m.band(band),
+    };
+    let show_status =
+        resource != Resource::Ram && matches!(band, RingBand::Caution | RingBand::High);
+    let track = div()
+        .id(format!("{name}-meter-track"))
         .test_support()
         .relative()
-        .size(if m.compact { rems(6.25) } else { RING_DIAMETER })
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            canvas(
-                move |bounds, window, cx| {
-                    if motion.moving {
-                        request_visible_frame(bounds, window, cx);
-                    }
-                },
-                move |bounds, (), window, _| {
-                    let center = bounds.center();
-                    let radius = bounds.size.width / 2. - RING_STROKE;
-                    let paint = |fraction: f32, color, window: &mut Window| {
-                        let mut path = PathBuilder::stroke(RING_STROKE);
-                        if let PathStyle::Stroke(ref mut style) = path.style {
-                            style.line_cap = LineCap::Round;
-                            style.line_join = LineJoin::Round;
-                        }
-                        let steps = (ARC_RESOLUTION * fraction).ceil() as usize;
-                        for i in 0..=steps {
-                            let clock = TAU * fraction * i as f32 / steps as f32;
-                            let p = center + point(radius * clock.sin(), radius * -clock.cos());
-                            if i == 0 {
-                                path.move_to(p);
-                            } else {
-                                path.line_to(p);
-                            }
-                        }
-                        if let Ok(path) = path.build() {
-                            window.paint_path(path, color);
-                        }
-                    };
-                    paint(1., m.border, window);
-                    if let Some(fraction) = motion.arc.filter(|&v| v > 0.) {
-                        paint(fraction, color, window);
-                    }
-                },
+        .h_1()
+        .w_full()
+        .rounded_full()
+        .bg(m.track)
+        .when_some(motion.arc, |track, ratio| {
+            track.child(
+                div()
+                    .id(format!("{name}-meter-fill"))
+                    .test_support()
+                    .h_full()
+                    .w(relative(ratio))
+                    .rounded_full()
+                    .bg(color),
             )
-            .absolute()
-            .size_full(),
-        )
-        .child(
-            h_flex()
-                .opacity(motion.opacity)
-                .items_baseline()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_size(if m.compact { rems(1.875) } else { rems(2.125) })
-                        .line_height(relative(1.1))
-                        .font_weight(FontWeight::BOLD)
-                        .child(text.trim_end_matches('%').to_owned()),
-                )
-                .when(text.ends_with('%'), |d| {
-                    d.child(hint(m, "%").text_sm().font_weight(FontWeight::SEMIBOLD))
-                }),
-        )
+        })
+        .when(motion.moving, |track| {
+            track.child(
+                canvas(request_visible_frame, |_, (), _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+        });
+    let headline = headline.unwrap_or_else(|| {
+        h_flex()
+            .items_baseline()
+            .gap_1()
+            .child(
+                number(text.trim_end_matches('%').to_owned())
+                    .text_size(if m.compact { rems(1.875) } else { rems(2.25) })
+                    .line_height(relative(1.))
+                    .font_weight(FontWeight::BOLD),
+            )
+            .when(text.ends_with('%'), |d| {
+                d.child(hint(m, "%").text_sm().font_weight(FontWeight::SEMIBOLD))
+            })
+            .when(show_status, |d| d.child(hint(m, status).text_color(color)))
+            .into_any_element()
+    });
+    recovered(
+        v_flex().min_w_0().gap_1().child(headline).child(track),
+        motion.opacity,
+    )
+    .id(id)
+    .role(Role::Group)
+    .aria_label(label)
+    .test_support()
 }
 
 #[derive(Clone, Copy)]
@@ -517,9 +629,6 @@ fn trace_with_extent(
     unit: TraceUnit,
     shared_extent: Option<(f32, f32)>,
 ) -> impl IntoElement {
-    if m.hide_trace {
-        return Empty.into_any_element();
-    }
     let (factor, suffix) = match unit {
         TraceUnit::Percent | TraceUnit::DeviceCpuPercent => (1., "%"),
         TraceUnit::Watts => (1., "W"),
@@ -527,6 +636,12 @@ fn trace_with_extent(
         TraceUnit::MillisecondsPerSecond => (1., "ms/s"),
     };
     let span = timeline.span().as_secs();
+    let latest_is_current = timeline.at(timeline.end()).is_some_and(|current| {
+        timeline
+            .points()
+            .last()
+            .is_some_and(|p| p.key() == current.key())
+    });
     // A subset of cores has a different denominator from whole-device CPU.
     let read_value = match unit {
         TraceUnit::DeviceCpuPercent => TracePlot::measured,
@@ -601,11 +716,13 @@ fn trace_with_extent(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    TracePlot::new(m, color, bounds).paint(
+                    TracePlot::new(m, color, bounds).paint_series(
                         points.into_iter().map(|(x, value, connects)| {
                             (x, value.map(|v| (v - extent.0) / range), connects)
                         }),
                         None,
+                        -extent.0 / range,
+                        latest_is_current,
                         window,
                     );
                 },
@@ -616,10 +733,17 @@ fn trace_with_extent(
         .child(
             h_flex()
                 .justify_between()
-                .gap_1()
-                .child(hint(m, format!("{span}초 전")))
-                .child(hint(m, axis).when(shared_extent.is_some(), |d| d.text_color(m.text)))
-                .child(hint(m, "현재")),
+                .gap_2()
+                .child(hint(m, format!("{span}초 전")).whitespace_nowrap())
+                .child(
+                    hint(m, axis)
+                        .min_w_0()
+                        .text_center()
+                        .when(observations > 0 || shared_extent.is_some(), |d| {
+                            d.text_color(m.text).font_weight(FontWeight::MEDIUM)
+                        }),
+                )
+                .child(hint(m, "현재").whitespace_nowrap()),
         )
         .into_any_element()
 }
@@ -716,31 +840,98 @@ impl TracePlot {
         cursor: Option<f32>,
         window: &mut Window,
     ) {
+        self.paint_series(points, cursor, 0., cursor.is_none(), window);
+    }
+
+    fn paint_series(
+        &self,
+        points: impl IntoIterator<Item = (f32, Option<f32>, bool)>,
+        cursor: Option<f32>,
+        zero: f32,
+        emphasize_end: bool,
+        window: &mut Window,
+    ) {
+        let m = self.metrics;
+        let field = m.background;
         let at = |x, y| Self::position(self.bounds, x, y);
-        let mut grid = PathBuilder::stroke(px(1.));
-        for h in [0., 0.5, 1.] {
+        let mut grid = PathBuilder::stroke(px(0.75));
+        for h in [0.25, 0.5, 0.75] {
             grid.move_to(at(0., h));
             grid.line_to(at(1., h));
+            grid.move_to(at(h, 0.));
+            grid.line_to(at(h, 1.));
         }
         if let Ok(path) = grid.build() {
-            window.paint_path(path, self.metrics.grid);
+            window.paint_path(path, m.grid.opacity(0.68));
         }
+        let mut baseline = PathBuilder::stroke(px(1.));
+        baseline.move_to(at(0., zero));
+        baseline.line_to(at(1., zero));
+        if let Ok(path) = baseline.build() {
+            window.paint_path(path, m.grid);
+        }
+
         let mut path = PathBuilder::stroke(TRACE_STROKE);
+        let mut area = PathBuilder::fill();
+        let mut open_span = false;
         let mut previous = None;
+        let mut endpoint = None;
         let mut has_segment = false;
-        for value in points {
-            match Self::mark(self.bounds, value, &mut previous) {
-                Some(TraceMark::Dot(dot)) => window.paint_quad(fill(dot, self.color)),
+        let baseline_y = at(0., 0.).y;
+        let mut points = points.into_iter().peekable();
+        while let Some(value) = points.next() {
+            let last = previous;
+            let mark = Self::mark(self.bounds, value, &mut previous);
+            if open_span
+                && !matches!(mark, Some(TraceMark::Segment(..)))
+                && let Some(end) = last
+            {
+                area.line_to(point(end.x, baseline_y));
+                area.close();
+                open_span = false;
+            }
+            let latest = emphasize_end && points.peek().is_none();
+            match mark {
+                Some(TraceMark::Dot(dot)) if latest => endpoint = Some(dot.center()),
+                Some(TraceMark::Dot(dot)) => {
+                    window.paint_quad(fill(dot, self.color).corner_radii(TRACE_DOT / 2.))
+                }
                 Some(TraceMark::Segment(from, to)) => {
+                    // On signed charts the zero line carries the meaning. Both
+                    // fill and stroke only use producer-approved connected edges.
+                    if zero == 0. {
+                        if !open_span {
+                            area.move_to(point(from.x, baseline_y));
+                            area.line_to(from);
+                            open_span = true;
+                        }
+                        area.line_to(to);
+                    }
                     path.move_to(from);
                     path.line_to(to);
                     has_segment = true;
+                    if latest {
+                        endpoint = Some(to);
+                    }
                 }
                 None => {}
             }
         }
+        if open_span && let Some(end) = previous {
+            area.line_to(point(end.x, baseline_y));
+            area.close();
+        }
+        if zero == 0.
+            && has_segment
+            && let Ok(path) = area.build()
+        {
+            window.paint_path(path, self.color.opacity(if m.dark { 0.12 } else { 0.08 }));
+        }
         if has_segment && let Ok(path) = path.build() {
             window.paint_path(path, self.color);
+        }
+        if let Some(end) = endpoint {
+            self.paint_endpoint(end, field, window);
         }
         if let Some(x) = cursor {
             let mut marker = PathBuilder::stroke(TRACE_STROKE);
@@ -748,8 +939,23 @@ impl TracePlot {
             marker.move_to(bottom);
             marker.line_to(top);
             if let Ok(marker) = marker.build() {
-                window.paint_path(marker, self.metrics.focus);
+                window.paint_path(marker, m.focus);
             }
+            let cap = Bounds::centered_at(top + point(px(0.), px(1.)), size(px(3.), px(3.)));
+            window.paint_quad(fill(cap, m.focus).corner_radii(px(1.5)));
         }
+    }
+
+    fn paint_endpoint(&self, end: Point<Pixels>, field: Hsla, window: &mut Window) {
+        let diameter = px(5.);
+        window.paint_quad(
+            fill(
+                Bounds::centered_at(end, size(diameter, diameter)),
+                self.color,
+            )
+            .corner_radii(diameter / 2.)
+            .border_widths(px(0.75))
+            .border_color(field),
+        );
     }
 }

@@ -34,6 +34,7 @@ impl NameGroup {
 
 struct Registration {
     app: Arc<AppIdentity>,
+    label_key: Arc<str>,
     last_seen: Instant,
     slot: Option<usize>,
 }
@@ -43,6 +44,7 @@ struct Registration {
 pub(in crate::dashboard_model) struct AppNames {
     identities: BTreeMap<Owner, Registration>,
     groups: BTreeMap<Arc<str>, NameGroup>,
+    labels: BTreeSet<Arc<str>>,
     // One scheduled check per owner. Refreshing a live owner only updates
     // last_seen; move its check forward when the original deadline arrives.
     checks: BTreeMap<Instant, Vec<Arc<AppIdentity>>>,
@@ -71,7 +73,8 @@ impl AppNames {
         for (sort_name, arrivals) in newcomers {
             let numbered = arrivals.len() > 1
                 || matches!(sort_name.as_ref(), "시스템" | "기타")
-                || self.groups.contains_key(&sort_name);
+                || self.groups.contains_key(&sort_name)
+                || self.labels.contains(&sort_name);
             for owner in arrivals {
                 let slot = match owner {
                     Owner::App(_) => Some(
@@ -83,9 +86,12 @@ impl AppNames {
                     Owner::System | Owner::Unassigned => None,
                 };
                 let base = display_name(owner);
-                let name = match slot {
-                    Some(number) if numbered => format!("{base} ({number})"),
-                    _ => base.to_owned(),
+                let (name, label_key) = match slot.filter(|_| numbered) {
+                    Some(number) => self.reserve_numbered_label(base, number),
+                    None => {
+                        self.labels.insert(Arc::clone(&sort_name));
+                        (base.to_owned(), Arc::clone(&sort_name))
+                    }
                 };
                 let app = Arc::new(AppIdentity {
                     owner: owner.clone(),
@@ -97,6 +103,7 @@ impl AppNames {
                     owner.clone(),
                     Registration {
                         app,
+                        label_key,
                         last_seen: now,
                         slot,
                     },
@@ -107,6 +114,25 @@ impl AppNames {
 
     pub(in crate::dashboard_model) fn identity(&self, owner: &Owner) -> Arc<AppIdentity> {
         Arc::clone(&self.identities[owner].app)
+    }
+
+    fn reserve_numbered_label(&mut self, base: &str, slot: usize) -> (String, Arc<str>) {
+        let stem = format!("{base} ({slot})");
+        let key: Arc<str> = stem.to_lowercase().into();
+        if self.labels.insert(Arc::clone(&key)) {
+            return (stem, key);
+        }
+
+        // A bundle can have a literal name such as "Twin (1)".
+        let mut number = 2;
+        loop {
+            let name = format!("{stem} ({number})");
+            let key: Arc<str> = name.to_lowercase().into();
+            if self.labels.insert(Arc::clone(&key)) {
+                return (name, key);
+            }
+            number += 1;
+        }
     }
 
     fn expire(&mut self, now: Instant) {
@@ -127,6 +153,7 @@ impl AppNames {
                         self.groups.remove(&app.sort_name);
                     }
                 }
+                self.labels.remove(&entry.label_key);
                 self.identities.remove(&app.owner);
             }
         }
@@ -138,9 +165,47 @@ fn display_name(owner: &Owner) -> &str {
         Owner::App(path) => path
             .file_stem()
             .and_then(|name| name.to_str())
-            .filter(|name| !name.trim().is_empty())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
             .unwrap_or("App"),
         Owner::System => "시스템",
         Owner::Unassigned => "기타",
     }
+}
+
+#[test]
+fn numbered_labels_distinguish_literal_names_and_release_expired_labels() {
+    let start = Instant::now();
+    let existing = Owner::App("/Existing/Twin (1).app".into());
+    let first = Owner::App("/One/Twin.app".into());
+    let second = Owner::App("/Two/Twin.app".into());
+    let later = Owner::App("/Later/Twin (2).app".into());
+    let mut names = AppNames::default();
+
+    names.observe(start, [&existing].into_iter());
+    names.observe(start, [&second, &first].into_iter());
+    names.observe(start, [&later].into_iter());
+
+    let labels: BTreeSet<_> = [&existing, &first, &second, &later]
+        .into_iter()
+        .map(|owner| names.identity(owner).name.to_lowercase())
+        .collect();
+    assert_eq!(labels.len(), 4);
+    assert_eq!(names.identity(&existing).name, "Twin (1)");
+    assert_eq!(names.identity(&second).name, "Twin (2)");
+
+    let after_history = start + HISTORY_SPAN + std::time::Duration::from_secs(1);
+    names.observe(after_history, [&later].into_iter());
+    assert_eq!(names.identity(&later).name, "Twin (2)");
+}
+
+#[test]
+fn visible_app_names_ignore_surrounding_whitespace() {
+    let mut names = AppNames::default();
+    let regular = Owner::App("/One/Twin.app".into());
+    let padded = Owner::App("/Two/ Twin .app".into());
+    names.observe(Instant::now(), [&regular, &padded].into_iter());
+
+    assert_eq!(names.identity(&regular).name, "Twin (1)");
+    assert_eq!(names.identity(&padded).name, "Twin (2)");
 }

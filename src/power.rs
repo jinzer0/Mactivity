@@ -3,6 +3,7 @@ use crate::metrics::{
     Interval, Method, Missing, Observation, PowerPoint, PowerReading, Stamp, Unit, Window,
 };
 use Observation::{Measured, Missing as Gap};
+pub(crate) use native::Smc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,7 +538,7 @@ mod native {
             && sys_string(c"kern.osversion").as_deref() == Some("25G241")
     }
 
-    pub(super) struct Smc(u32);
+    pub(crate) struct Smc(u32);
     impl Drop for Smc {
         fn drop(&mut self) {
             // SAFETY: unique owning connection returned by a successful IOServiceOpen.
@@ -545,7 +546,7 @@ mod native {
         }
     }
     impl Smc {
-        pub(super) fn open() -> Result<Self, Missing> {
+        pub(crate) fn open() -> Result<Self, Missing> {
             // SAFETY: C string is static. The matching call consumes the created dictionary.
             let matching = unsafe { IOServiceMatching(c"AppleSMC".as_ptr()) };
             if matching.is_null() {
@@ -562,7 +563,7 @@ mod native {
             smc_error(kr, 0)?;
             Ok(Self(conn))
         }
-        // The 80-byte AppleSMC user client record on this arm64 profile. Send only
+        // The 80-byte AppleSMC user client record on tested arm64 profiles. Send only
         // READ_KEYINFO (9) or READ_BYTES (5), never write, enumerate or alter a key.
         fn read<const N: usize>(&self, key: &[u8; 4], kind: &[u8; 4]) -> Result<[u8; N], Missing> {
             let mut req = [0u8; 80];
@@ -599,7 +600,7 @@ mod native {
                 .and_then(|b| b.try_into().ok())
                 .ok_or(Missing::Unavailable)
         }
-        pub(super) fn float(&self, key: &[u8; 4]) -> Result<f64, Missing> {
+        pub(crate) fn float(&self, key: &[u8; 4]) -> Result<f64, Missing> {
             let v = f32::from_le_bytes(self.read(key, b"flt ")?);
             v.is_finite()
                 .then(|| f64::from(v))

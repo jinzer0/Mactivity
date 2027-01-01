@@ -34,22 +34,37 @@ const THEMES: [(&str, ThemeMode); 2] = [("light", ThemeMode::Light), ("dark", Th
 #[derive(Clone, Copy)]
 enum Output<'a> {
     Baseline,
-    Screenshots(&'a Path),
+    Screenshots {
+        directory: &'a Path,
+        fixed_metrics: bool,
+    },
 }
 
 #[allow(dead_code)] // Called only by the standalone tests/headless.rs target.
-pub(crate) fn capture(directory: &Path) {
-    let output = Output::Screenshots(directory);
+pub(crate) fn capture(directory: &Path, fixed_metrics: bool) {
+    let output = Output::Screenshots {
+        directory,
+        fixed_metrics,
+    };
+    if !fixed_metrics {
+        let minimum = directory.join("minimum");
+        fs::create_dir(&minimum).expect("create minimum window capture folder");
+        minimum_window(&minimum);
+    }
     overview(output);
-    destinations(output);
     mini(output);
+    destinations(output);
 }
 
 fn headless(mode: ThemeMode, output: Output<'_>) -> HeadlessAppContext {
     let mut cx = HeadlessAppContext::with_platform(
         match output {
-            Output::Baseline => Arc::new(NoopTextSystem::new()),
-            Output::Screenshots(_) => gpui_kit::platform::current_platform(true).text_system(),
+            Output::Baseline
+            | Output::Screenshots {
+                fixed_metrics: true,
+                ..
+            } => Arc::new(NoopTextSystem::new()),
+            Output::Screenshots { .. } => gpui_kit::platform::current_platform(true).text_system(),
         },
         Arc::new(AllAssets),
         current_headless_renderer,
@@ -151,16 +166,7 @@ fn destinations(output: Output<'_>) {
             let mut cx = headless(mode, output);
             let (feed, publish) = LiveFeed::manual();
             let (handle, view) = dashboard(&mut cx, viewport, Some(&feed));
-            cx.update(|cx| {
-                view.update(cx, |view, cx| {
-                    view.report_menu(MenuSettings::new(true, MenuMetric::Memory, true), cx);
-                    view.report_consent(
-                        ConsentSettings::new(Ok(LoginStatus::Disabled), false, Some(true))
-                            .with_alert(false, true, ""),
-                        cx,
-                    );
-                });
-            });
+            apply_fixture_preferences(&mut cx, &view);
             destinations::publish_history(&mut cx, &view, publish);
             for destination in destinations {
                 destination.open(&mut cx, handle);
@@ -170,6 +176,96 @@ fn destinations(output: Output<'_>) {
         }
     }
     assert_matches(&failures);
+}
+
+fn apply_fixture_preferences(cx: &mut HeadlessAppContext, view: &Entity<DashboardView>) {
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.report_menu(MenuSettings::new(true, MenuMetric::Memory, true), cx);
+            view.report_consent(
+                ConsentSettings::new(Ok(LoginStatus::Disabled), false, Some(true))
+                    .with_alert(false, true, ""),
+                cx,
+            );
+        });
+    });
+}
+
+fn minimum_window(directory: &Path) {
+    const VIEWPORT: (u16, u16) = (720, 600);
+    let output = Output::Screenshots {
+        directory,
+        fixed_metrics: false,
+    };
+    for (theme, mode) in THEMES {
+        let mut cx = headless(mode, output);
+        let (feed, publish) = LiveFeed::manual();
+        let (handle, view) = dashboard(&mut cx, VIEWPORT, Some(&feed));
+        apply_fixture_preferences(&mut cx, &view);
+        destinations::publish_history(&mut cx, &view, publish);
+        let capture = |cx: &mut HeadlessAppContext, page: &str| {
+            let _ = check(output, cx, handle, (&format!("{page}-{theme}"), VIEWPORT));
+        };
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            for id in ["overview-CPU", "overview-GPU", "overview-RAM"] {
+                assert_fits(win, id);
+            }
+        })
+        .expect("paint dashboard");
+        capture(&mut cx, "dashboard");
+        cx.update_window(handle, |_, win, cx| {
+            win.click("open-dashboard-settings", cx);
+            assert_fits(win, "interval-1000");
+        })
+        .expect("paint settings");
+        capture(&mut cx, "settings");
+        cx.update_window(handle, |_, win, cx| win.press("escape", cx))
+            .expect("close settings");
+        for (page, shortcut, ids) in [
+            ("cpu", "cmd-2", &["cpu-device-usage", "app-search"][..]),
+            ("gpu", "cmd-3", &["gpu-device-usage"]),
+            ("ram", "cmd-4", &["ram-capacity-percent", "app-search"]),
+            (
+                "battery",
+                "cmd-5",
+                &[
+                    "power-current-input",
+                    "power-current-consumption",
+                    "power-current-battery",
+                ],
+            ),
+            ("network", "cmd-6", &["network-receive", "network-send"]),
+        ] {
+            cx.update_window(handle, |_, win, cx| {
+                win.press(shortcut, cx);
+                for id in ids {
+                    assert_fits(win, id);
+                }
+            })
+            .expect("paint resource page");
+            capture(&mut cx, page);
+        }
+        cx.update_window(handle, |_, win, cx| {
+            win.press("cmd-7", cx);
+            let capacity = win
+                .within("storage-volume-1")
+                .find("storage-volume-capacity");
+            assert!(capacity.visible() && capacity.bounds().bottom() <= win.viewport_size().height);
+        })
+        .expect("paint storage");
+        capture(&mut cx, "storage");
+    }
+}
+
+fn assert_fits(window: &gpui_kit::Window, id: &str) {
+    let element = window.find(id.to_owned());
+    let bounds = element.bounds();
+    let viewport = window.viewport_size();
+    assert!(
+        element.visible() && bounds.right() <= viewport.width && bounds.bottom() <= viewport.height,
+        "{id} outside minimum viewport: {bounds:?}"
+    );
 }
 
 #[test]
@@ -247,11 +343,17 @@ fn check(
             .is_some(),
         "{path}: blank paint"
     );
-    if let Output::Screenshots(directory) = output {
-        assert!(
-            !cx.text_system().all_font_names().is_empty(),
-            "missing system fonts"
-        );
+    if let Output::Screenshots {
+        directory,
+        fixed_metrics,
+    } = output
+    {
+        if !fixed_metrics {
+            assert!(
+                !cx.text_system().all_font_names().is_empty(),
+                "missing system fonts"
+            );
+        }
         image.save(directory.join(file)).expect("save headless PNG");
         return None;
     }

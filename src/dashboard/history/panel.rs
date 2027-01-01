@@ -2,11 +2,12 @@ use super::{
     ChartPoint, DashboardView, Entry, ExitHistory, FirstSample, HISTORY_SPAN, Inspection,
     KEY_CONTEXT, LastSample, NextSample, PreviousSample, Resource, SHORT, SampleKey, Target,
 };
-use crate::dashboard::visual::{Metrics, TracePlot, heading, hint, scalar};
+use crate::dashboard::visual::{Metrics, TracePlot, hint, panel, panel_title, scalar};
 use crate::dashboard_model::{DashboardSample, Timeline, TrendKey};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonGroup, ButtonVariants},
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -65,88 +66,110 @@ impl DashboardView {
         let painted_end = inspection
             .map(|i| i.query.end)
             .or_else(|| live.as_ref().map(|trace| trace.end()));
-        let toolbar = h_flex()
-            .gap_1()
-            .flex_wrap()
-            .children(
-                [
-                    (SHORT, "history-60", "60초"),
-                    (HISTORY_SPAN, "history-900", "15분"),
-                ]
-                .into_iter()
-                .zip(&history.ranges)
-                .filter(|((range, _, _), _)| inspection.is_some() || *range == HISTORY_SPAN)
-                .map(|((range, id, label), focus)| {
-                    let opener = focus.clone();
-                    let selected = inspection.is_some() && span == range;
-                    let label = if inspection.is_none() {
-                        "15분 기록 보기"
-                    } else {
-                        label
-                    };
-                    Button::new(id)
-                        .outline()
-                        .xsmall()
-                        .selected(selected)
-                        .label(label)
-                        .accessibility_label(if selected {
-                            format!("{label} · 선택됨")
-                        } else {
-                            label.into()
-                        })
-                        .disabled(disabled)
-                        .track_focus(focus)
-                        .on_click(cx.listener(move |this, _, win, cx| {
-                            this.open_history(
-                                Entry {
-                                    span: range,
-                                    target: Target::Last,
-                                    painted_end: None,
-                                    opener: opener.clone(),
-                                },
-                                win,
-                                cx,
-                            );
-                        }))
-                }),
-            )
-            .child(
-                Button::new("history-inspect")
-                    .ghost()
-                    .xsmall()
-                    .label(if inspection.is_some() {
-                        "마지막 시점"
-                    } else {
-                        "60초 기록 보기"
-                    })
-                    .disabled(disabled)
-                    .track_focus(&history.toggle)
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        this.open_history(
-                            Entry {
-                                span,
-                                target: Target::Last,
-                                painted_end: None,
-                                opener: this.history.toggle.clone(),
-                            },
-                            win,
-                            cx,
-                        );
-                    })),
-            )
-            .child(self.history_peak(live.as_deref(), cx))
-            .when(inspection.is_some(), |d| {
-                d.child(
-                    Button::new("history-live")
-                        .outline()
-                        .xsmall()
-                        .label("실시간으로 돌아가기")
-                        .disabled(disabled)
-                        .on_click(cx.listener(|this, _, win, cx| this.exit_history(win, cx))),
-                )
-            });
-
+        let peak = self.history_peak(live.as_deref(), cx);
         let frozen = inspection.is_some();
+        let ranges = [
+            (SHORT, "history-60", "60초"),
+            (HISTORY_SPAN, "history-900", "15분"),
+        ]
+        .into_iter()
+        .zip(&history.ranges)
+        .filter(|((range, _, _), _)| frozen || *range == HISTORY_SPAN)
+        .map(|((range, id, label), focus)| {
+            let opener = focus.clone();
+            let selected = frozen && span == range;
+            let label = if !frozen {
+                "15분 기록 보기"
+            } else {
+                label
+            };
+            Button::new(id)
+                .outline()
+                .xsmall()
+                .selected(selected)
+                .label(label)
+                .accessibility_label(if selected {
+                    format!("{label} · 선택됨")
+                } else {
+                    label.into()
+                })
+                .disabled(disabled)
+                .track_focus(focus)
+                .on_click(cx.listener(move |this, _, win, cx| {
+                    this.history_range(range, opener.clone(), win, cx);
+                }))
+        });
+        let inspect = Button::new("history-inspect")
+            .ghost()
+            .xsmall()
+            .label(if frozen {
+                "마지막 시점"
+            } else {
+                "60초 기록 보기"
+            })
+            .disabled(disabled)
+            .track_focus(&history.toggle)
+            .on_click(cx.listener(move |this, _, win, cx| {
+                this.open_history(
+                    Entry {
+                        span,
+                        target: Target::Last,
+                        painted_end: None,
+                        opener: this.history.toggle.clone(),
+                    },
+                    win,
+                    cx,
+                );
+            }));
+        let toolbar = h_flex().gap_2().flex_wrap();
+        let (toolbar, navigation) = if let Some(i) = inspection {
+            let selected = self.selected_history_key();
+            let steps = [
+                (
+                    false,
+                    "history-previous",
+                    "이전 시점",
+                    IconName::ChevronLeft,
+                ),
+                (true, "history-next", "다음 시점", IconName::ChevronRight),
+            ]
+            .map(|(forward, id, label, icon)| {
+                Button::new(id)
+                    .xsmall()
+                    .outline()
+                    .icon(icon)
+                    .accessibility_label(label)
+                    .tooltip(label)
+                    .disabled(disabled || i.adjacent(forward, selected).is_none())
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        this.history_step(forward, win, cx);
+                    }))
+            });
+            (
+                toolbar
+                    .child(ButtonGroup::new("history-ranges").children(ranges))
+                    .child(
+                        Button::new("history-live")
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::Activity)
+                            .label("실시간으로 돌아가기")
+                            .disabled(disabled)
+                            .on_click(cx.listener(|this, _, win, cx| this.exit_history(win, cx))),
+                    ),
+                Some(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(h_flex().gap_1().children(steps))
+                        .child(inspect)
+                        .child(peak),
+                ),
+            )
+        } else {
+            (toolbar.children(ranges).child(inspect).child(peak), None)
+        };
+
         let mode = if frozen {
             "과거 사용량"
         } else {
@@ -162,10 +185,10 @@ impl DashboardView {
             .aria_label(format!("{mode} · {range} · 0–100% · 시점 선택"))
             .test_support()
             .track_focus(&history.chart)
-            .border_1()
-            .rounded(m.radius)
+            .border_b_1()
             .border_color(m.border)
             .focus(|s| s.border_color(m.focus))
+            .when(!disabled, |plot| plot.cursor_crosshair())
             .on_click(cx.listener(move |this, event: &ClickEvent, win, cx| {
                 if this.settings.is_open() {
                     return;
@@ -220,9 +243,42 @@ impl DashboardView {
                     );
                 })
                 .w_full()
-                .h(rems(2.)),
+                .h(rems(if frozen { 5. } else { 2.25 })),
             );
 
+        let chart_panel = panel(m)
+            .when(!frozen, |panel| {
+                panel.gap_1().border_t_1().border_color(m.border)
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .justify_between()
+                    .child(panel_title(
+                        m,
+                        if frozen {
+                            IconName::Clock
+                        } else {
+                            IconName::Activity
+                        },
+                        mode,
+                    ))
+                    .child(toolbar),
+            )
+            .child(plot)
+            .when(!frozen, |d| {
+                d.child(
+                    h_flex()
+                        .justify_between()
+                        .flex_wrap()
+                        .child(hint(m, "60초 전"))
+                        .child(hint(m, "0–100%"))
+                        .child(hint(m, "현재")),
+                )
+            })
+            .children(inspection.map(|i| summary::FrozenTimeAxis::new(i, m, sample.is_some())))
+            .children(navigation);
         let graph = v_flex()
             .id("system-history")
             .min_w_0()
@@ -240,25 +296,8 @@ impl DashboardView {
             .on_action(
                 cx.listener(|this, _: &NextSample, win, cx| this.history_step(true, win, cx)),
             )
-            .gap_2()
-            .child(heading(if frozen {
-                mode
-            } else {
-                "실시간 사용량 · 최근 60초"
-            }))
-            .child(toolbar)
-            .child(plot)
-            .when(!frozen, |d| {
-                d.child(
-                    h_flex()
-                        .justify_between()
-                        .flex_wrap()
-                        .child(hint(m, "60초 전"))
-                        .child(hint(m, "0–100%"))
-                        .child(hint(m, "현재")),
-                )
-            })
-            .children(inspection.map(|i| summary::FrozenTimeAxis::new(i, m, sample.is_some())))
+            .gap_3()
+            .child(chart_panel)
             .children(inspection.map(|i| self.history_summary(i, m, cx)));
         Some(self.history_with_spikes(graph, resource, m, cx))
     }

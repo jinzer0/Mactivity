@@ -168,7 +168,7 @@ fn recovery15_expiry_cleanup_status(cx: &mut TestAppContext) {
     assert_eq!(initial.summaries, [younger.clone(), older]);
     let [initial_cpu, initial_ram] = summary_panels(cx, window);
     assert!(matches!(initial_cpu.rows.as_slice(), [row] if row.ends_with("90%")));
-    assert!(matches!(initial_ram.rows.as_slice(), [row] if row.ends_with("8 GB")));
+    assert!(matches!(initial_ram.rows.as_slice(), [row] if row.ends_with("7.5 GB")));
 
     // Block retention cleanup only: both events are committed and no live samples are sent.
     fs::create_dir(&fault).unwrap();

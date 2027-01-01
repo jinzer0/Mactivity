@@ -20,6 +20,151 @@ const IDENTITY_CUE: &str = "detail-process-identity-cue";
 const APP_MISSING_CUE: &str = "detail-app-missing-cue";
 const PROCESS_STATUS_CUE: &str = "detail-process-status-cue";
 
+#[gpui_kit::test]
+fn narrow_inspector_navigation_reveals_the_focused_region(cx: &mut TestAppContext) {
+    let mut inspector = Inspector::open(cx);
+    let stamp = inspector.stamp();
+    let mut apps = super::super::tests::mixed_gpu_apps(stamp);
+    for number in 1..=14 {
+        let mut group = super::super::tests::mixed_gpu_apps(stamp).groups.remove(1);
+        let owner = mactivity::apps::Owner::App(format!("/Fixture/Extra{number}.app").into());
+        group.owner = owner;
+        group.members[0].id.pid += number;
+        apps.groups.push(group);
+    }
+    inspector.publish(
+        cx,
+        DashboardStream::default().present(ProducerFrame::new(stamp).with_apps(Ok(apps))),
+    );
+    cx.simulate_window_resize(inspector.window, size(px(720.), px(600.)));
+    let paint_reveal = |window: &mut Window, cx: &mut App| {
+        // The test platform delivers deferred layout and scroll frames explicitly.
+        for _ in 0..2 {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        }
+    };
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-2", cx);
+        assert!(window.find(BROWSER).visible());
+        window.click(BROWSER, cx);
+    });
+    inspector.draw(cx, |window, cx| {
+        paint_reveal(window, cx);
+        assert_eq!(window.find("process-inspector").focused(), Some(true));
+        assert!(window.find("app-total-cpu").visible());
+        window.press("escape", cx);
+    });
+    inspector.draw(cx, |window, cx| {
+        paint_reveal(window, cx);
+        assert_eq!(window.find(BROWSER).focused(), Some(true));
+        assert!(window.find(BROWSER).visible());
+        window.press("enter", cx);
+    });
+    inspector.draw(cx, |window, cx| {
+        paint_reveal(window, cx);
+        assert!(window.find("app-total-cpu").visible());
+        window.press("cmd-f", cx);
+    });
+    inspector.draw(cx, |window, cx| {
+        paint_reveal(window, cx);
+        let search = window.find("app-search");
+        assert_eq!(search.focused(), Some(true));
+        assert!(search.visible());
+    });
+    cx.simulate_window_resize(inspector.window, size(px(720.), px(1400.)));
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-1", cx);
+        window.press("cmd-2", cx);
+        let before = window.find("cpu-device-usage").bounds();
+        window.click(BROWSER, cx);
+        paint_reveal(window, cx);
+        assert_eq!(window.find("cpu-device-usage").bounds(), before);
+        assert!(window.find("app-total-cpu").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn app_browser_explains_waiting_and_empty_search_without_losing_selection(cx: &mut TestAppContext) {
+    let mut inspector = Inspector::open(cx);
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-2", cx);
+        assert_eq!(
+            window.find("app-browser-status").label(),
+            Some("첫 앱별 CPU 측정을 기다리는 중")
+        );
+        assert!(window.try_find("app-search").is_none());
+    });
+    inspector.step(cx, FixtureStep::Steady);
+    cx.simulate_window_resize(inspector.window, size(px(720.), px(600.)));
+    inspector.draw(cx, |window, _| {
+        let browser = window.find(BROWSER);
+        assert!(browser.visible());
+        assert!(browser.bounds().bottom() <= window.find("core-meter-0").bounds().top());
+    });
+    for width in [1200., 720.] {
+        cx.simulate_window_resize(inspector.window, size(px(width), px(1200.)));
+        inspector.draw(cx, |window, cx| {
+            window.click(BROWSER, cx);
+            assert_eq!(window.find(BROWSER).selected(), Some(true));
+            window.click(PROCESS, cx);
+            assert!(window.within(PROCESS).find("process-row-pid").visible());
+            window.press("cmd-f", cx);
+            window.input("nothing matches", cx);
+            assert_eq!(
+                window.find("app-browser-status").label(),
+                Some("검색 결과 없음 · 검색어를 변경하거나 지우세요")
+            );
+            assert!(window.try_find(BROWSER).is_none());
+            assert_eq!(window.find("process-inspector").label(), Some("Browser"));
+            assert!(window.find("app-selection-filtered").visible());
+            assert!(
+                window
+                    .find("selected-process")
+                    .label()
+                    .unwrap()
+                    .contains("PID 102")
+            );
+            window.press("cmd-a", cx);
+            window.press("backspace", cx);
+            assert_eq!(window.find(BROWSER).selected(), Some(true));
+            assert!(window.try_find("app-selection-filtered").is_none());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn gpu_inspector_leads_with_execution_time_and_explains_unsupported_scope(cx: &mut TestAppContext) {
+    let mut inspector = Inspector::open(cx);
+    inspector.mixed_gpu(cx);
+    inspector.draw(cx, |window, cx| {
+        window.press("cmd-3", cx);
+        for (app, value) in [
+            (BROWSER, "12 ms/s"),
+            ("app-row:/Fixture/기타.app", "0 ms/s"),
+            ("app-row:/Fixture/Editor.app", "— · 미지원"),
+        ] {
+            window.click(app, cx);
+            let gpu = window.find("app-total-gpu");
+            assert_eq!(gpu.label(), Some("GPU 실행 시간"));
+            assert_eq!(gpu.value(), Some(value));
+            assert!(gpu.bounds().left() < window.find("app-total-cpu").bounds().left());
+        }
+        window.click(BROWSER, cx);
+        window.click(PROCESS, cx);
+        assert_eq!(window.find(PROCESS).selected(), Some(true));
+    });
+    inspector.step(cx, FixtureStep::Steady);
+    inspector.draw(cx, |window, _| {
+        assert!(window.find("gpu-device-usage").visible());
+        assert_eq!(
+            window.find("app-browser-status").label(),
+            Some("앱·프로세스별 GPU 실행 시간 측정 미지원")
+        );
+        assert!(window.try_find("app-search").is_none());
+    });
+}
+
 struct Inspector {
     window: AnyWindowHandle,
     view: Entity<DashboardView>,
@@ -130,8 +275,10 @@ fn only_the_fresh_process_identity_flashes_on_each_resource(cx: &mut TestAppCont
             }
         };
         publish(&mut inspector, cx);
+        inspector.draw(cx, |window, cx| window.press(tab, cx));
+        // Settle the page entrance before checking the process cue's layout.
+        cx.executor().advance_clock(Duration::from_millis(200));
         let row_bounds = inspector.draw(cx, |window, cx| {
-            window.press(tab, cx);
             window.click(BROWSER, cx);
             assert!(window.find(APP_CUE).visible());
             window.click(PROCESS, cx);

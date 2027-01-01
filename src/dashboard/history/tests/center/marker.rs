@@ -30,9 +30,7 @@ fn check_marker_click(cx: &mut TestAppContext, timing: MarkerTiming, offset: f32
     let [_, b, gap] = chart.keys;
     let expected = (Some(b), Some("80%".to_owned()), false);
     let actual = ENDPOINTS.map(|(range, seconds, _)| {
-        cx.update_window(chart.window, |_, win, cx| win.click(range, cx))
-            .unwrap();
-        cx.run_until_parked();
+        chart.select_final_record_in_range(cx, range);
         cx.update_window(chart.window, |_, win, cx| {
             win.render_frame(cx);
             assert!(win.find("history-missing").visible(), "{range}");

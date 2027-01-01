@@ -16,6 +16,12 @@ fn silent_start_and_wake_expire_once_and_recover(cx: &mut TestAppContext) {
         win.press("cmd-shift-m", cx);
     });
     let mini = cx.update(|cx| cx.windows().into_iter().find(|h| *h != dashboard).unwrap());
+    frame(cx, mini, |win, _| {
+        assert_eq!(
+            win.find("mini-sample-status").label(),
+            Some(missing_text(Missing::Pending))
+        );
+    });
     let clock = cx.executor();
     let changes = std::rc::Rc::new(Cell::new(0));
     let observed = changes.clone();
@@ -43,7 +49,7 @@ fn silent_start_and_wake_expire_once_and_recover(cx: &mut TestAppContext) {
         }
         changes.set(0);
         clock.advance_clock(Duration::from_millis(4_999));
-        assert_eq!(status(cx), missing_text(Missing::Pending));
+        assert_eq!(status(cx), "새 측정값을 기다리는 중");
         clock.advance_clock(Duration::from_millis(1));
         let header = status(cx);
         clock.advance_clock(Duration::from_secs(30));
@@ -51,6 +57,14 @@ fn silent_start_and_wake_expire_once_and_recover(cx: &mut TestAppContext) {
         expired.push((header, menu.unavailable(), changes.get()));
         frame(cx, mini, |win, _| {
             assert_eq!(win.find("mini-cpu").value(), Some("—"));
+            assert_eq!(
+                win.find("mini-sample-status").label(),
+                Some(missing_text(Missing::Stale))
+            );
+            assert!(
+                win.try_find("mini-cpu-leader:/Fixture/Browser.app")
+                    .is_none()
+            );
         });
         let stamp = Stamp {
             at: clock.now(),
@@ -64,6 +78,11 @@ fn silent_start_and_wake_expire_once_and_recover(cx: &mut TestAppContext) {
         menu.shows("CPU 40%", None, true);
         frame(cx, mini, |win, _| {
             assert_eq!(win.find("mini-cpu").value(), Some("40%"));
+            assert_eq!(
+                win.find("mini-sample-status").label(),
+                Some("실시간 사용량")
+            );
+            assert!(win.find("mini-cpu-leader:/Fixture/Browser.app").visible());
         });
     }
     cx.update(MonitorSession::request_quit);

@@ -18,7 +18,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let sources = ["src/mac_status.m", "src/mac_status/notifications.m"];
+    let sources = [
+        "src/mac_status.m",
+        "src/mac_status/notifications.m",
+        "src/dashboard/app_icons.m",
+    ];
     for path in sources.into_iter().chain(["src/mac_status/bridge.h"]) {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -43,7 +47,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .strip_prefix("MACOSX_DEPLOYMENT_TARGET=")
         .ok_or_else(|| io::Error::other("rustc did not report the macOS deployment target"))?;
 
-    let objects = [out.join("mac_status.o"), out.join("mac_notifications.o")];
+    let objects = [
+        out.join("mac_status.o"),
+        out.join("mac_notifications.o"),
+        out.join("app_icons.o"),
+    ];
     for (source, object) in sources.into_iter().zip(&objects) {
         run(Command::new("xcrun")
             .args(["--sdk", "macosx", "clang", "-arch", "arm64"])

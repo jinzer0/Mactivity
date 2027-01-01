@@ -166,6 +166,17 @@ fn spike_summary_and_detail_share_the_observation_before_midnight(cx: &mut TestA
         assert_eq!(detail.value(), Some("23:59:59"));
         assert_eq!(win.find("history-total").value(), Some("90%"));
         assert_eq!(summary, "12월 31일 23:59:59 · 90%");
+        assert_eq!(
+            win.find("history-start").value(),
+            Some("12월 31일 23:45:01")
+        );
+        assert_eq!(win.find("history-end").value(), Some("1월 1일 00:00:01"));
+        win.press("escape", cx);
+        assert!(win.find("spike-reading").visible());
+        assert_eq!(win.find("spike-summaries").focused(), Some(true));
+        win.press("escape", cx);
+        assert!(win.try_find("spike-reading").is_none());
+        assert_eq!(win.find("spike-summaries").focused(), Some(true));
     })
     .unwrap();
     let snapshot = session.diagnosis().unwrap();

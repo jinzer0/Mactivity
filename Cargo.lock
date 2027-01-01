@@ -4156,7 +4156,7 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mactivity"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
