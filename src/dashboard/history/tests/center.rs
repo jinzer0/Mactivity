@@ -92,9 +92,7 @@ impl<const N: usize> RamChart<N> {
         position: impl FnOnce(Bounds<Pixels>, &[ChartPoint]) -> Point<Pixels>,
     ) {
         let window = self.window;
-        cx.update_window(window, |_, win, cx| win.click(range, cx))
-            .unwrap();
-        cx.run_until_parked();
+        self.select_final_record_in_range(cx, range);
         cx.update_window(window, |_, win, cx| {
             win.render_frame(cx);
             assert!(win.find("history-missing").visible());
@@ -114,6 +112,15 @@ impl<const N: usize> RamChart<N> {
             win.pointer_move(at, None, cx);
             win.pointer_down(at, MouseButton::Left, cx);
             win.pointer_up(at, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn select_final_record_in_range(&self, cx: &mut TestAppContext, range: &'static str) {
+        cx.update_window(self.window, |_, win, cx| {
+            win.click(range, cx);
+            win.press("end", cx);
         })
         .unwrap();
         cx.run_until_parked();

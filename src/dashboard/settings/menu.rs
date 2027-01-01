@@ -1,15 +1,12 @@
-use super::{ChoiceAccessibility, Metrics, SettingsEvent, SettingsHandler, heading, hint};
-use crate::preferences::diagnosis::MenuMetric;
-use gpui_kit::component::{
-    Selectable, Sizable,
-    button::{Button, ButtonVariants},
-    h_flex,
-    switch::Switch,
-    v_flex,
+use super::{
+    Metrics, SettingsControls, SettingsEvent, heading, hint, section, segment, segment_preview,
+    segment_tray, setting_toggle, status,
 };
+use crate::preferences::diagnosis::MenuMetric;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{button::ButtonGroup, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuChange {
@@ -47,81 +44,81 @@ impl MenuSettings {
         self
     }
 
-    pub(super) fn render(self, m: Metrics, on_event: Option<&SettingsHandler>) -> Div {
-        let section = v_flex()
-            .gap_2()
-            .p_3()
-            .rounded(m.radius)
-            .bg(m.surface)
-            .child(heading("메뉴 막대"));
-        let Some(on_event) = on_event else {
-            return section.child(hint(m, "메뉴 막대에 표시"));
+    pub(super) fn render(self, m: Metrics, controls: Option<&SettingsControls>, cx: &App) -> Div {
+        let options = [
+            ("menu-metric-cpu", "CPU", MenuMetric::Cpu),
+            ("menu-metric-ram", "RAM", MenuMetric::Memory),
+            ("menu-metric-power", "Mac 소비전력", MenuMetric::Power),
+        ];
+        let options = if let Some(controls) = controls {
+            controls
+                .reveal(
+                    "menu-metric",
+                    segment_tray(m).child(ButtonGroup::new("menu-metric-segments").children(
+                        options.map(|(id, label, metric)| {
+                            let on_event = controls.on_event.clone();
+                            segment(m, id, label, self.metric == metric, cx)
+                                .flex_1()
+                                .on_click(move |_, window, cx| {
+                                    on_event(
+                                        &SettingsEvent::Menu(MenuChange::Metric(metric)),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                        }),
+                    )),
+                )
+                .into_any_element()
+        } else {
+            segment_tray(m)
+                .child(h_flex().children(options.map(|(_, label, metric)| {
+                    segment_preview(m, label, self.metric == metric).flex_1()
+                })))
+                .into_any_element()
         };
-        let change = Rc::clone(on_event);
-        section
+
+        section(m, IconName::PanelTop, "메뉴 막대")
             .child(
-                Switch::new("menu-bar-visible")
-                    .label("메뉴 막대에 표시")
-                    .small()
-                    .checked(self.active)
-                    .on_change(move |checked, window, cx| {
-                        change(
-                            &SettingsEvent::Menu(MenuChange::Visibility(*checked)),
-                            window,
-                            cx,
-                        );
+                v_flex()
+                    .gap_1()
+                    .child(setting_toggle(
+                        m,
+                        controls,
+                        "menu-bar-visible",
+                        "메뉴 막대에 표시",
+                        self.active,
+                        false,
+                        |checked| SettingsEvent::Menu(MenuChange::Visibility(checked)),
+                    ))
+                    .when(self.can_stay_open, |row| {
+                        row.child(hint(m, "켜면 창을 모두 닫아도 계속 측정합니다."))
                     }),
             )
-            .when(self.can_stay_open && self.active, |section| {
-                section.child(hint(m, "창을 닫아도 계속 측정합니다."))
-            })
-            .child(hint(m, "표시할 항목"))
             .child(
-                h_flex().gap_1().children(
-                    [
-                        ("menu-metric-cpu", "CPU", MenuMetric::Cpu),
-                        ("menu-metric-ram", "RAM", MenuMetric::Memory),
-                        ("menu-metric-power", "Mac 소비전력", MenuMetric::Power),
-                    ]
-                    .map(|(id, label, metric)| {
-                        let on_event = Rc::clone(on_event);
-                        Button::new(id)
-                            .ghost()
-                            .small()
-                            .label(label)
-                            .selected(self.metric == metric)
-                            .map(|mut button| {
-                                ChoiceAccessibility(&mut button)
-                                    .aria_selected(self.metric == metric);
-                                button
-                            })
-                            .on_click(move |_, window, cx| {
-                                on_event(
-                                    &SettingsEvent::Menu(MenuChange::Metric(metric)),
-                                    window,
-                                    cx,
-                                );
-                            })
+                v_flex()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(m.border)
+                    .pt_2()
+                    .child(heading("표시할 항목").text_sm())
+                    .child(options)
+                    .when(self.metric == MenuMetric::Power, |row| {
+                        row.child(hint(
+                            m,
+                            "Mac 소비전력은 추가 측정으로 값을 읽을 수 있을 때 표시됩니다.",
+                        ))
                     }),
-                ),
             )
             .when_some(self.message, |section, text| {
-                section.child(menu_notice(m, "menu-bar-error", text))
+                section.child(status(m, "menu-bar-error", text))
             })
             .when(self.save_failed, |section| {
-                section.child(menu_notice(
+                section.child(status(
                     m,
                     "menu-bar-save-error",
                     "메뉴 막대 설정을 저장하지 못했습니다.",
                 ))
             })
     }
-}
-
-fn menu_notice(m: Metrics, id: &'static str, text: &'static str) -> impl IntoElement {
-    hint(m, text)
-        .id(id)
-        .role(Role::Status)
-        .aria_label(text)
-        .test_support()
 }

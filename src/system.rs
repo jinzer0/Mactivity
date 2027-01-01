@@ -458,6 +458,7 @@ pub struct RawSensor {
     pub kind: SensorKind,
     pub unit: SensorUnit,
     pub source: &'static str,
+    pub method: Method,
     pub window: Window,
     pub value: Observation<f64>,
 }
@@ -491,6 +492,7 @@ pub fn sensor_sample(
         .find(|s| s.scope == request.scope && s.kind == request.kind)
     {
         result.source = raw.source.into();
+        result.method = raw.method;
         result.value = if raw.window != request.window {
             Observation::Missing(Missing::Stale)
         } else {
@@ -550,6 +552,7 @@ pub struct SystemCollector {
     cpu: CpuDelta,
     transfers: Vec<(TransferScope, TransferDelta)>,
     native_clock: Option<native::ClockSnapshot>,
+    native_temperature: native::TemperatureSession,
     native_tiers: Option<Vec<Option<&'static str>>>,
 }
 
@@ -588,13 +591,6 @@ impl SystemCollector {
                 return Observation::Missing(reason);
             }
         };
-        for sensor in &mut system.sensors {
-            if sensor.source
-                == "host_processor_info:PROCESSOR_CPU_COUNTERS_INFO:cycles/active_mach_time"
-            {
-                sensor.method = Method::Derived;
-            }
-        }
         if let Some(reason) = native.queries.iter().find_map(|q| match q.outcome {
             Observation::Missing(reason)
                 if q.source == "host_processor_info:PROCESSOR_CPU_LOAD_INFO" =>
@@ -720,6 +716,7 @@ pub struct NativeQuery {
 
 mod native {
     use super::*;
+    use crate::power::Smc;
     use std::{
         ffi::{CStr, c_char, c_void},
         mem::size_of,
@@ -768,9 +765,6 @@ mod native {
         fn IORegistryEntryGetParentEntry(entry: u32, plane: *const c_char, parent: *mut u32)
         -> i32;
         fn IOObjectConformsTo(object: u32, class: *const c_char) -> u32;
-        fn IOHIDEventSystemClientCreateSimpleClient(allocator: Ref) -> Ref;
-        fn IOHIDEventSystemClientCopyServices(client: Ref) -> Ref;
-        fn IOHIDServiceClientCopyProperty(service: Ref, key: Ref) -> Ref;
     }
     #[link(name = "SystemConfiguration", kind = "framework")]
     unsafe extern "C" {
@@ -1580,7 +1574,7 @@ mod native {
             } else { Observation::Missing(Missing::Pending) };
             RawSensor { scope: SensorScope::Core(tick.id), kind: SensorKind::CurrentClock, unit: SensorUnit::Hertz,
                 source: "host_processor_info:PROCESSOR_CPU_COUNTERS_INFO:cycles/active_mach_time",
-                window: interval.map_or(Window::Point(current.stamp), Window::Interval), value }
+                method: Method::Derived, window: interval.map_or(Window::Point(current.stamp), Window::Interval), value }
         }).collect()
     }
     #[test]
@@ -1813,13 +1807,125 @@ mod native {
         selection.display_names = names;
         Ok((selection, transfers))
     }
+    // Component thermal zones verified on Mac17,8. Keys are case-sensitive.
+    const CPU_THERMAL_ZONES: &[&[u8; 4]] = &[
+        b"Tp00", b"Tp04", b"Tp08", b"Tp0C", b"Tp0G", b"Tp0K", b"Tp0O", b"Tp0R", b"Tp0U", b"Tp0X",
+        b"Tp0a", b"Tp0d", b"Tp0g", b"Tp0j", b"Tp0m", b"Tp0p", b"Tp0u", b"Tp0y",
+    ];
+    const GPU_THERMAL_ZONES: &[&[u8; 4]] = &[
+        b"Tg0U", b"Tg0X", b"Tg0d", b"Tg0g", b"Tg0j", b"Tg1Y", b"Tg1c",
+    ];
+
+    pub(super) fn temperature_profile() -> bool {
+        identity("hw.model") == "Mac17,8" && identity("kern.osversion") == "25G450"
+    }
+
+    #[derive(Default)]
+    pub(super) enum TemperatureSession {
+        #[default]
+        Off,
+        Unverified,
+        Tested(Result<Smc, Missing>),
+    }
+
+    impl TemperatureSession {
+        fn reader(&mut self, budget: &Budget<'_>) -> Result<&Smc, Missing> {
+            if matches!(self, Self::Off) {
+                *self = if budget.call(temperature_profile)? {
+                    Self::Tested(budget.call(Smc::open)?)
+                } else {
+                    Self::Unverified
+                };
+            }
+            match self {
+                Self::Tested(reader) => reader.as_ref().map_err(|reason| *reason),
+                Self::Unverified | Self::Off => Err(Missing::Unavailable),
+            }
+        }
+    }
+
+    fn hottest_temperature(
+        keys: &[&[u8; 4]],
+        mut read: impl FnMut(&[u8; 4]) -> Result<f64, Missing>,
+    ) -> Result<f64, Missing> {
+        let mut hottest: f64 = 0.0;
+        for key in keys {
+            let value = read(key)?;
+            if !(value > 0.0 && value <= 150.0) {
+                return Err(Missing::Unavailable);
+            }
+            hottest = hottest.max(value);
+        }
+        (hottest > 0.0)
+            .then_some(hottest)
+            .ok_or(Missing::Unsupported)
+    }
+
+    #[test]
+    fn temperature_max_requires_every_mapped_zone_and_a_valid_celsius_reading() {
+        let keys = &[b"Tp00", b"Tp04", b"Tp08"];
+        let mut values = [Ok(59.0), Ok(63.5), Ok(61.0)].into_iter();
+        assert_eq!(
+            hottest_temperature(keys, |_| values.next().unwrap()),
+            Ok(63.5)
+        );
+        for invalid in [0.0, f64::NAN, 151.0] {
+            let mut values = [Ok(59.0), Ok(invalid), Ok(61.0)].into_iter();
+            assert_eq!(
+                hottest_temperature(keys, |_| values.next().unwrap()),
+                Err(Missing::Unavailable)
+            );
+        }
+        let mut values = [Ok(59.0), Err(Missing::PermissionDenied), Ok(61.0)].into_iter();
+        assert_eq!(
+            hottest_temperature(keys, |_| values.next().unwrap()),
+            Err(Missing::PermissionDenied)
+        );
+    }
+
+    fn temperature_sensor(
+        stamp: Stamp,
+        scope: SensorScope,
+        source: &'static str,
+        keys: &[&[u8; 4]],
+        reader: Result<&Smc, Missing>,
+        budget: &Budget<'_>,
+        queries: &mut Vec<NativeQuery>,
+    ) -> Result<RawSensor, Missing> {
+        let start = Stamp {
+            at: Instant::now(),
+            ..stamp
+        };
+        let value = reader
+            .and_then(|smc| hottest_temperature(keys, |key| budget.call(|| smc.float(key))?));
+        let end = Stamp {
+            at: Instant::now(),
+            ..stamp
+        };
+        Ok(RawSensor {
+            scope,
+            kind: SensorKind::Temperature,
+            unit: SensorUnit::Celsius,
+            source,
+            method: Method::Derived,
+            window: Interval::between(start, end).map_or(Window::Point(end), Window::Interval),
+            value: query(source, value, queries)?,
+        })
+    }
+
+    struct GpuObservations {
+        utilization: Vec<Reading<f64, GpuId>>,
+        integrated: Option<GpuId>,
+    }
+
     fn gpu(
         stamp: Stamp,
         enabled: bool,
         budget: &Budget<'_>,
         sensors: &mut Vec<RawSensor>,
-    ) -> Result<Vec<Reading<f64, GpuId>>, Missing> {
+    ) -> Result<GpuObservations, Missing> {
         let mut result = Vec::new();
+        let mut integrated = Vec::new();
         each_service(c"IOAccelerator", budget, |entry| {
             budget.check()?;
             let Some(device_id) = id(entry) else {
@@ -1845,6 +1951,10 @@ mod native {
                 ),
             });
             if enabled {
+                // SAFETY: live registry entry and static terminated class name.
+                if unsafe { IOObjectConformsTo(entry.0, c"AGXAcceleratorG17X".as_ptr()) } != 0 {
+                    integrated.push(GpuId(device_id));
+                }
                 for (key, kind, unit) in [
                     (
                         c"Temperature(C)",
@@ -1872,6 +1982,7 @@ mod native {
                             }
                             SensorKind::RatedClock => unreachable!(),
                         },
+                        method: Method::Observed,
                         window,
                         value: value.map_or(
                             Observation::Missing(Missing::Unsupported),
@@ -1882,46 +1993,20 @@ mod native {
             }
             Ok(())
         })?;
-        Ok(result)
+        Ok(GpuObservations {
+            utilization: result,
+            integrated: match integrated.as_slice() {
+                [gpu_id] => Some(*gpu_id),
+                _ => None,
+            },
+        })
     }
-    fn optional_sensors(
+    fn registry_cpu_clocks(
         stamp: Stamp,
         budget: &Budget<'_>,
         sensors: &mut Vec<RawSensor>,
         attempts: &mut Vec<String>,
     ) -> Result<(), Missing> {
-        budget.check()?;
-        // Only public HID property APIs are used. Private event ABI is absent
-        // from the SDK; a property with no verified unit/scope is never a reading.
-        // SAFETY: default allocator is valid; Create result is CF-owned.
-        let client = Cf::owned(unsafe { IOHIDEventSystemClientCreateSimpleClient(ptr::null()) });
-        if let Some(client) = client {
-            budget.check()?;
-            // SAFETY: live client; Copy result is retained and released below.
-            let services = Cf::owned(unsafe { IOHIDEventSystemClientCopyServices(client.0) });
-            if let Some(services) = services {
-                // SAFETY: CopyServices returns a CFArray; check type before array access.
-                if unsafe { CFGetTypeID(services.0) == CFArrayGetTypeID() } {
-                    let count = unsafe { CFArrayGetCount(services.0) };
-                    attempts.push(format!("IOHID simple-client temperature property query: examined {}/{} accessible services; no unit/scope or private event schema assumed", count.min(256), count));
-                    for index in 0..count.min(256) {
-                        budget.check()?;
-                        // SAFETY: index within CFArray count, parent stays live.
-                        let service = unsafe { CFArrayGetValueAtIndex(services.0, index) };
-                        if let Some(key) = Cf::string(c"Temperature") {
-                            // SAFETY: service borrowed from live array, key live.
-                            let _property = Cf::owned(unsafe {
-                                IOHIDServiceClientCopyProperty(service, key.0)
-                            });
-                        }
-                    }
-                }
-            } else {
-                attempts.push("IOHID simple-client CopyServices: no accessible services (Unavailable, denial not proven)".into());
-            }
-        } else {
-            attempts.push("IOHID simple-client creation failed (Unavailable)".into());
-        }
         // Probe actual current-clock fields only. clock-frequency/hw.cpufrequency
         // are deliberately excluded: they describe rated/static frequencies.
         let mut cpu_channels = 0;
@@ -1938,6 +2023,7 @@ mod native {
                     kind: SensorKind::CurrentClock,
                     unit: SensorUnit::Hertz,
                     source: "IORegistry:AppleARMCPU:current-clock-frequency",
+                    method: Method::Observed,
                     window: Window::Point(Stamp {
                         at: Instant::now(),
                         ..stamp
@@ -1991,6 +2077,9 @@ mod native {
         cancel: &Cancellation,
     ) -> Result<RawNative, Missing> {
         let enabled = collector.advanced_sensors;
+        if !enabled {
+            collector.native_temperature = TemperatureSession::Off;
+        }
         let budget = Budget {
             cancel,
             start: Instant::now(),
@@ -2064,21 +2153,51 @@ mod native {
             &mut queries,
         )? {
             Observation::Measured(value) => value,
-            Observation::Missing(reason) | Observation::Partial { reason, .. } => vec![Reading {
-                source: "IORegistry:IOAccelerator:PerformanceStatistics".into(),
-                method: Method::Observed,
-                unit: Unit::Percent,
-                scope: GpuId(0),
-                window: Window::Point(stamp),
-                value: Observation::Missing(reason),
-            }],
+            Observation::Missing(reason) | Observation::Partial { reason, .. } => GpuObservations {
+                utilization: vec![Reading {
+                    source: "IORegistry:IOAccelerator:PerformanceStatistics".into(),
+                    method: Method::Observed,
+                    unit: Unit::Percent,
+                    scope: GpuId(0),
+                    window: Window::Point(stamp),
+                    value: Observation::Missing(reason),
+                }],
+                integrated: None,
+            },
         };
         let mut sensor_attempts = Vec::new();
         let mut clock = None;
         if enabled {
+            let reader = collector.native_temperature.reader(&budget);
+            sensors.push(temperature_sensor(
+                stamp,
+                SensorScope::Cpu,
+                "AppleSMC:CPU thermal zones (max)",
+                CPU_THERMAL_ZONES,
+                reader,
+                &budget,
+                &mut queries,
+            )?);
+            if let Some(gpu_id) = gpu.integrated
+                && let Some(temperature) = sensors.iter_mut().find(|sensor| {
+                    sensor.scope == SensorScope::Gpu(gpu_id)
+                        && sensor.kind == SensorKind::Temperature
+                        && matches!(sensor.value, Observation::Missing(_))
+                })
+            {
+                *temperature = temperature_sensor(
+                    stamp,
+                    SensorScope::Gpu(gpu_id),
+                    "AppleSMC:GPU thermal zones (max)",
+                    GPU_THERMAL_ZONES,
+                    reader,
+                    &budget,
+                    &mut queries,
+                )?;
+            }
             let optional = query(
-                "IOHID+AppleARMCPU:optional",
-                optional_sensors(stamp, &budget, &mut sensors, &mut sensor_attempts),
+                "IORegistry:AppleARMCPU:optional clocks",
+                registry_cpu_clocks(stamp, &budget, &mut sensors, &mut sensor_attempts),
                 &mut queries,
             )?;
             if let Observation::Missing(reason) = optional {
@@ -2086,29 +2205,6 @@ mod native {
                     "optional source query ended: {reason:?}; baseline observations retained"
                 ));
             }
-            let cpu_temperature = match processor_info(0x1000_0002, &budget) {
-                Ok(_) => {
-                    sensor_attempts.push("PROCESSOR_TEMPERATURE returned data without a public value/unit layout: Unavailable, raw values not interpreted".into());
-                    Missing::Unavailable
-                }
-                Err(reason) => {
-                    sensor_attempts.push(format!(
-                        "host_processor_info:PROCESSOR_TEMPERATURE: {reason:?}"
-                    ));
-                    reason
-                }
-            };
-            sensors.push(RawSensor {
-                scope: SensorScope::Cpu,
-                kind: SensorKind::Temperature,
-                unit: SensorUnit::Celsius,
-                source: "host_processor_info:PROCESSOR_TEMPERATURE; IOHID:Temperature property",
-                window: Window::Point(Stamp {
-                    at: Instant::now(),
-                    ..stamp
-                }),
-                value: Observation::Missing(cpu_temperature),
-            });
             match processor_info(3, &budget) {
                 Ok((buffer, processors)) if buffer.count == processors * 12 => {
                     let mut timebase = Timebase { numer: 0, denom: 0 };
@@ -2154,6 +2250,7 @@ mod native {
                         kind: SensorKind::CurrentClock,
                         unit: SensorUnit::Hertz,
                         source: "host_processor_info:PROCESSOR_CPU_COUNTERS_INFO",
+                        method: Method::Observed,
                         window: Window::Point(Stamp {
                             at: Instant::now(),
                             ..stamp
@@ -2184,7 +2281,7 @@ mod native {
             system: RawSystemSnapshot {
                 cpu,
                 memory,
-                gpu,
+                gpu: gpu.utilization,
                 sensors,
             },
             volumes,
@@ -2306,11 +2403,12 @@ fn live_probe() {
     for name in ["hw.model", "kern.osproductversion", "kern.osversion"] {
         println!("identity {name}={}", native::identity(name));
     }
+    let thermal_profile = native::temperature_profile();
     let (tx, rx) = mpsc::channel();
     let mut collector = SystemCollector::default();
     let mut sequence = 0;
     let worker = Worker::start(Activity::Foreground, move |tick, cancel| {
-        collector.advanced_sensors = sequence >= 2;
+        collector.advanced_sensors = matches!(sequence, 2 | 3);
         let mode = collector.advanced_sensors;
         tx.send((sequence, mode, collector.collect_native(tick.stamp, cancel)))
             .unwrap();
@@ -2318,10 +2416,33 @@ fn live_probe() {
     })
     .unwrap();
     let mut results = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         results.push(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     }
     worker.shutdown().unwrap();
+    if thermal_profile {
+        for (_, _, result) in results.iter().filter(|(_, enabled, _)| *enabled) {
+            let Observation::Measured(native) = result else {
+                panic!("native acquisition must run: {result:?}");
+            };
+            for scope in [SensorScope::Cpu, SensorScope::Gpu(native.system.gpu.scope)] {
+                let reading = native
+                    .system
+                    .sensors
+                    .iter()
+                    .find(|s| s.unit == Unit::Celsius && s.scope == scope)
+                    .expect("temperature channel for the matching scope");
+                println!("thermal_probe={reading:?}");
+                assert!(
+                    matches!(reading.value, Observation::Measured(v) if v > 0.0),
+                    "expected a measured temperature on the tested profile: {reading:?}"
+                );
+                assert!(reading.source.starts_with("AppleSMC:"));
+                assert_eq!(reading.method, Method::Derived);
+                assert!(matches!(reading.window, Window::Interval(_)));
+            }
+        }
+    }
     for (sequence, enabled, result) in results {
         let native = match result {
             Observation::Measured(sample) => sample,
@@ -2373,6 +2494,14 @@ fn live_probe() {
         for attempt in native.sensor_attempts {
             println!("sensor_probe={attempt}");
         }
+        if !enabled {
+            assert!(
+                native
+                    .queries
+                    .iter()
+                    .all(|q| !q.source.starts_with("AppleSMC:"))
+            );
+        }
         for query in native.queries {
             println!("native_query={query:?}");
         }
@@ -2421,7 +2550,7 @@ fn live_probe() {
         assert!(difference <= 256_000_000);
     }
     println!(
-        "smoke: four native ticks, advanced off/off/on/on; worker cancelled and joined; no publication remains; no child or helper process retained"
+        "smoke: five native ticks, advanced off/off/on/on/off; worker cancelled and joined; no publication remains; no child or helper process retained"
     );
 }
 
@@ -2494,6 +2623,7 @@ mod fixtures {
             kind,
             window,
             source: "fixture:scoped-channel",
+            method: Method::Observed,
             unit: match kind {
                 SensorKind::Temperature => SensorUnit::Celsius,
                 SensorKind::CurrentClock | SensorKind::RatedClock => SensorUnit::Megahertz,

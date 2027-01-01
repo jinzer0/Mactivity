@@ -109,9 +109,16 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
             cx.simulate_window_resize(window, size(px(width), px(height)));
             cx.update_window(window, |_, window, cx| {
                 window.render_frame(cx);
+                let heading = window.find("overview-app-usage");
+                assert_eq!(heading.label(), Some("상위 앱"));
+                assert_eq!(window.find("leader-scope-CPU").label(), Some("CPU 사용량"));
+                assert_eq!(
+                    window.find("leader-scope-RAM").label(),
+                    Some("메모리 사용량")
+                );
                 for (id, label) in [
                     (CPU_BROWSER, "CPU 1위 · Browser · 24% · 앱 상세 열기"),
-                    (RAM_EDITOR, "RAM 1위 · Editor · 2 GB · 앱 상세 열기"),
+                    (RAM_EDITOR, "RAM 1위 · Editor · 1.9 GB · 앱 상세 열기"),
                 ] {
                     let leader = window.try_find(id);
                     assert_eq!(
@@ -121,6 +128,14 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
                     );
                     let leader = leader.unwrap();
                     assert!(leader.visible() && leader.bounds().bottom() <= px(height));
+                }
+                for id in ["overview-CPU", "overview-GPU", "overview-RAM"] {
+                    let card = window.find(id);
+                    assert!(card.bounds().top() > heading.bounds().bottom());
+                    assert!(
+                        card.visible() && card.bounds().bottom() <= px(height),
+                        "{id}"
+                    );
                 }
             })
             .unwrap();
@@ -146,7 +161,7 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
         );
         assert_eq!(
             window.find(RAM_BROWSER).label(),
-            Some("RAM 1위 · Browser · 3 GB · 앱 상세 열기")
+            Some("RAM 1위 · Browser · 2.8 GB · 앱 상세 열기")
         );
         for _ in 0..20 {
             if window.find(RAM_BROWSER).focused() == Some(true) {
@@ -178,7 +193,17 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
         assert!(window.try_find(CPU_BROWSER).is_none());
         assert!(window.try_find(RAM_BROWSER).is_none());
         assert!(window.find(CPU_EDITOR).visible());
+        assert_eq!(window.find("leader-status-CPU").label(), Some("일부 측정"));
+        assert_eq!(window.find("leader-disclosure").expanded(), Some(false));
         window.click("leader-disclosure", cx);
+        assert_eq!(window.find("leader-disclosure").expanded(), Some(true));
+        assert!(
+            window
+                .find("leader-skipped-processes")
+                .label()
+                .unwrap()
+                .starts_with("측정에서 빠진 프로세스 ")
+        );
         assert!(!window.find(RAM_EDITOR).label().unwrap().contains("1위"));
         let partial = window.find("leader-partial-CPU:/Fixture/Browser.app");
         assert!(partial.visible());
@@ -191,6 +216,8 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
         assert_eq!(unassigned.label(), Some("기타 · 5%"));
         assert!(window.try_find("leader-system-CPU").is_none());
         window.click("leader-disclosure", cx);
+        assert_eq!(window.find("leader-disclosure").expanded(), Some(false));
+        assert!(window.try_find("leader-skipped-processes").is_none());
     })
     .unwrap();
 
@@ -252,4 +279,43 @@ fn diagnosis_leader_navigation(cx: &mut TestAppContext) {
         assert_ne!(window.find("process-inspector").label(), Some("Editor"));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn overview_meter_retargets_without_moving_the_latest_reading(cx: &mut TestAppContext) {
+    let (window, view, mut fixture, at) = open(cx);
+    let read_meter = |cx: &mut TestAppContext, label| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("cpu-ring").label(), Some(label));
+            let track = window.find("CPU-meter-track").bounds();
+            window.try_find("CPU-meter-fill").map(|fill| {
+                let fill = fill.bounds();
+                assert_eq!(fill.left(), track.left());
+                assert!(fill.right() <= track.right());
+                fill.size.width / track.size.width
+            })
+        })
+        .unwrap()
+    };
+    fixture.set_next(FixtureStep::Rings(Some(60)));
+    publish(cx, &view, &mut fixture, at);
+    let initial = read_meter(cx, "CPU 60% · 주의").unwrap();
+    assert!((initial - 0.6).abs() < 0.01);
+
+    fixture.set_next(FixtureStep::Rings(Some(20)));
+    publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+    assert_eq!(read_meter(cx, "CPU 20% · 정상"), Some(initial));
+    cx.executor().advance_clock(Duration::from_millis(70));
+    let easing = read_meter(cx, "CPU 20% · 정상").unwrap();
+    assert!((0.2..initial).contains(&easing));
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    fixture.set_next(FixtureStep::Rings(Some(85)));
+    publish(cx, &view, &mut fixture, at + Duration::from_secs(2));
+    assert!((read_meter(cx, "CPU 85% · 높음").unwrap() - 0.85).abs() < 0.01);
+
+    fixture.set_next(FixtureStep::Rings(None));
+    publish(cx, &view, &mut fixture, at + Duration::from_secs(3));
+    assert_eq!(read_meter(cx, "CPU — · 측정값 없음"), None);
 }

@@ -1,12 +1,16 @@
 use super::visual::{
-    COLLECTION_HEIGHT, Metrics, compact_fact, fact, fact_with_value, heading, hint, missing,
-    number, section, system, transfer, transfer_rate,
+    COLLECTION_HEIGHT, Metrics, heading, hint, missing, number, panel, panel_title, system,
+    transfer, transfer_rate,
 };
-use crate::dashboard_model::{DashboardSample, Resource, current_value, missing_text};
+use crate::dashboard_model::{DashboardSample, current_value, missing_text};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Selectable,
+    Icon, Selectable, Sizable,
     button::{Button, ButtonVariants},
-    h_flex, v_flex,
+    collapsible::Collapsible,
+    h_flex,
+    progress::Progress,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -17,41 +21,46 @@ use mactivity::{
 };
 use std::time::{Duration, Instant};
 
+const STARTUP_VOLUME: &str = "시동 디스크";
+
 pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, allows_motion: bool) -> Div {
-    const STARTUP_VOLUME: &str = "시동 디스크";
-    let mut volumes = section(m, "여유 공간");
-    let mut devices = section(m, "디스크 읽기·쓰기");
+    let mut volumes = panel(m).child(panel_title(m, IconName::HardDrive, "여유 공간"));
+    let mut devices = panel(m).child(panel_title(m, IconName::Activity, "디스크 읽기·쓰기"));
     match system(sample) {
         Observation::Measured(native)
         | Observation::Partial {
             subtotal: native, ..
         } => {
-            let startup = match &native.volumes.default {
+            volumes = match &native.volumes.default {
                 Observation::Measured(v) => {
                     let name = v.display_name.as_deref().unwrap_or(STARTUP_VOLUME);
-                    volumes = volumes.child(volume(m, v, name.to_owned()));
-                    name
+                    volumes.child(startup_volume(m, v, name))
                 }
-                Observation::Partial { reason, .. } | Observation::Missing(reason) => {
-                    volumes = volumes.child(fact(m, STARTUP_VOLUME, missing(*reason)));
-                    STARTUP_VOLUME
-                }
+                Observation::Partial { reason, .. } | Observation::Missing(reason) => volumes
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_x_3()
+                            .gap_y_1()
+                            .justify_between()
+                            .child(heading(STARTUP_VOLUME).text_sm())
+                            .child(hint(m, missing(*reason))),
+                    ),
             };
-            let mut labels = std::collections::BTreeSet::from([startup.to_owned()]);
-            let others = native.volumes.detail.iter().filter(
-                |v| !matches!(&native.volumes.default, Observation::Measured(d) if d.id == v.id),
-            );
-            volumes = volumes.children(others.enumerate().map(|(i, v)| {
-                let mut name = v
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| format!("볼륨 {}", i + 1));
-                // Distinct mounts can coincide after control characters are stripped.
-                while !labels.insert(name.clone()) {
-                    name = format!("{name} · {}", i + 1);
-                }
-                volume(m, v, name)
-            }));
+            // Only public mount points have display names in the native sample.
+            let other_volumes: Vec<_> = native
+                .volumes
+                .detail
+                .iter()
+                .filter(|volume| !volume.startup_data && volume.display_name.is_some())
+                .cloned()
+                .collect();
+            if !other_volumes.is_empty() {
+                volumes = volumes.child(OtherVolumes {
+                    metrics: m,
+                    volumes: other_volumes,
+                });
+            }
             let disks = native
                 .transfers
                 .iter()
@@ -73,9 +82,10 @@ pub(super) fn page(sample: Option<&DashboardSample>, m: Metrics, allows_motion: 
     }
     v_flex()
         .gap_4()
+        .when(m.compact, |page| page.gap_3())
         .child(volumes)
-        .child(devices)
         .child(LogicalIo::new(sample, m, allows_motion))
+        .child(devices)
 }
 
 const DIRECTIONS: [(&str, &str); 2] = [("logical-read", "읽기"), ("logical-write", "쓰기")];
@@ -91,7 +101,8 @@ struct Selection {
 
 struct ProcessIo {
     id: String,
-    label: String,
+    name: String,
+    pid: String,
     rates: [Observation<f64>; 2],
 }
 
@@ -162,7 +173,8 @@ impl LogicalIo {
                             let rates = [&usage.read, &usage.written];
                             ProcessIo {
                                 id: format!("storage-process-{}-{}", id.pid, id.start_unix_micros),
-                                label: format!("{} · PID {}", process.name(), id.pid),
+                                name: process.name().to_owned(),
+                                pid: format!("PID {}", id.pid),
                                 rates: std::array::from_fn(|i| {
                                     let reading = rates[i];
                                     match current_value(reading, sample.stamp()) {
@@ -171,6 +183,12 @@ impl LogicalIo {
                                             Observation::Missing(Missing::Stale)
                                         }
                                         _ if reading.unit != Unit::BytesPerSecond => {
+                                            Observation::Missing(Missing::Unavailable)
+                                        }
+                                        Observation::Measured(n)
+                                        | Observation::Partial { subtotal: n, .. }
+                                            if !n.is_finite() || n < 0. =>
+                                        {
                                             Observation::Missing(Missing::Unavailable)
                                         }
                                         value => value,
@@ -227,14 +245,17 @@ impl RenderOnce for LogicalIo {
                     .saturating_duration_since(start);
                 if elapsed < SELECTION_TINT {
                     let remaining = 1. - elapsed.as_secs_f32() / SELECTION_TINT.as_secs_f32();
-                    tint = Some(m.trace(Resource::Cpu).opacity(0.14 * remaining * remaining));
+                    tint = Some(m.storage.opacity(0.14 * remaining * remaining));
                 }
             }
             if tint.is_none() {
                 selected.update(cx, |selection, _| selection.tint_at = None);
             }
         }
-        let body = section(m, "앱별 읽기·쓰기");
+        let body = panel(m)
+            .border_t_1()
+            .border_color(m.border)
+            .child(panel_title(m, IconName::LayoutDashboard, "앱별 읽기·쓰기"));
         let apps = match self.apps {
             Ok(apps) if apps.is_empty() => return body.child(hint(m, "표시할 앱 없음")),
             Ok(apps) => apps,
@@ -252,6 +273,7 @@ impl RenderOnce for LogicalIo {
                 Owner::Unassigned => "storage-app:unassigned".into(),
             };
             let state = selected.clone();
+            let [read, write] = app.rates.map(transfer_rate);
             let mut button = Button::new(id)
                 .ghost()
                 .h_auto()
@@ -259,10 +281,25 @@ impl RenderOnce for LogicalIo {
                 .min_w_0()
                 .px_2()
                 .py_2()
+                .when(m.compact, |button| button.py_1p5())
                 .selected(active)
+                .when(active, |button| button.bg(m.surface))
                 .accessibility_label(app.name.clone())
                 .child(
-                    io_row(heading(app.name).text_sm().flex_1().min_w_0().truncate()).children(
+                    io_row(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(heading(app.name).text_sm().truncate())
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size_3()
+                                    .flex_shrink_0()
+                                    .text_color(if active { m.storage } else { m.muted }),
+                            ),
+                    )
+                    .children(
                         DIRECTIONS
                             .into_iter()
                             .zip(app.rates)
@@ -279,48 +316,52 @@ impl RenderOnce for LogicalIo {
                         }
                     });
                 });
-            ButtonSelection(&mut button).aria_selected(active);
+            ButtonSelection(&mut button)
+                .aria_selected(active)
+                .aria_description(format!("읽기 {read}, 쓰기 {write}"));
             button
         });
         let list = v_flex()
             .id("logical-io")
+            .role(Role::Group)
+            .aria_label("앱별 읽기·쓰기")
+            .test_support()
             .min_w_0()
-            .min_h_0()
-            .max_h(COLLECTION_HEIGHT)
-            .overflow_y_scroll()
             .flex_1()
+            .child(io_headers(
+                m,
+                "앱",
+                ["logical-read-header", "logical-write-header"],
+            ))
             .child(
-                io_row(hint(m, "앱").flex_1().min_w_0())
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(m.border)
-                    .children(DIRECTIONS.map(|(id, label)| {
-                        io_column(hint(m, label))
-                            .id(format!("{id}-header"))
-                            .test_support()
-                    })),
-            )
-            .children(rows);
+                v_flex()
+                    .id("storage-app-rows")
+                    .min_w_0()
+                    .min_h_0()
+                    .max_h(COLLECTION_HEIGHT)
+                    .overflow_y_scroll()
+                    .children(rows),
+            );
         body.child(
             div()
                 .flex()
                 .items_start()
-                .gap_4()
+                .gap_3()
                 .min_w_0()
-                .when(m.inspector_stacked(window), |d| {
-                    d.flex_col().items_stretch()
-                })
+                .when(m.stacked(window), |d| d.flex_col().items_stretch())
                 .child(list)
                 .child(inspector.unwrap_or_else(|| {
-                    section(m, PROCESS_IO).min_w_0().flex_1().child(hint(
-                        m,
-                        if owner.is_some() {
-                            "선택한 앱을 찾을 수 없음"
-                        } else {
-                            "앱 선택"
-                        },
-                    ))
+                    process_panel(m).child(process_header()).child(
+                        hint(
+                            m,
+                            if owner.is_some() {
+                                "선택한 앱이 목록에 없습니다. 다른 앱을 선택하세요."
+                            } else {
+                                "앱을 선택하면 소속 프로세스의 속도를 볼 수 있습니다."
+                            },
+                        )
+                        .p_2(),
+                    )
                 })),
         )
     }
@@ -330,13 +371,27 @@ fn io_row(app: Div) -> Div {
     h_flex().w_full().min_w_0().gap_2().items_start().child(app)
 }
 
+fn io_headers(m: Metrics, label: &'static str, ids: [&'static str; 2]) -> Div {
+    io_row(hint(m, label).flex_1().min_w_0())
+        .px_2()
+        .py_1()
+        .border_b_1()
+        .border_color(m.border)
+        .children(
+            DIRECTIONS
+                .into_iter()
+                .zip(ids)
+                .map(|((_, label), id)| io_column(hint(m, label)).id(id).test_support()),
+        )
+}
+
 fn io_column(content: Div) -> Div {
     h_flex()
         .w(relative(0.3))
         .max_w(IO_COLUMN_WIDTH)
         .flex_shrink_0()
         .justify_end()
-        .child(content)
+        .child(content.min_w_0().whitespace_normal().text_right())
 }
 
 fn io_rate(
@@ -350,16 +405,8 @@ fn io_rate(
         Observation::Missing(_) => hint(m, value.clone()),
         Observation::Partial { subtotal, reason } => v_flex()
             .gap_1()
-            .child(
-                h_flex()
-                    .justify_end()
-                    .child(number(transfer_rate(Observation::Measured(subtotal))).text_xs()),
-            )
-            .child(
-                h_flex()
-                    .justify_end()
-                    .child(hint(m, format!("일부: {}", missing_text(reason)))),
-            ),
+            .child(number(transfer_rate(Observation::Measured(subtotal))).text_xs())
+            .child(hint(m, format!("일부 측정 · {}", missing_text(reason)))),
     };
     io_column(content)
         .id(id)
@@ -372,7 +419,10 @@ fn io_rate(
 fn process_inspector(m: Metrics, app: &mut AppIo, tint: Option<Hsla>) -> Div {
     let processes = std::mem::take(&mut app.processes);
     let name = heading(app.name.clone())
+        .text_sm()
         .truncate()
+        .min_w_0()
+        .px_2()
         .id("storage-detail-name")
         .test_support()
         .when_some(tint, |name, tint| {
@@ -389,34 +439,71 @@ fn process_inspector(m: Metrics, app: &mut AppIo, tint: Option<Hsla>) -> Div {
                 .size_full(),
             )
         });
-    section(m, PROCESS_IO).min_w_0().flex_1().child(name).child(
-        v_flex()
-            .id("storage-process-inspector")
-            .role(Role::Group)
-            .aria_label(app.name.clone())
-            .test_support()
-            .min_h_0()
-            .max_h(COLLECTION_HEIGHT)
-            .overflow_y_scroll()
-            .children(processes.into_iter().map(|process| {
+    let has_processes = !processes.is_empty();
+    let inspector = v_flex()
+        .id("storage-process-inspector")
+        .role(Role::Group)
+        .aria_label(app.name.clone())
+        .test_support()
+        .min_h_0()
+        .max_h(COLLECTION_HEIGHT)
+        .overflow_y_scroll()
+        .when(!has_processes, |d| {
+            d.child(hint(m, "표시할 프로세스 없음").p_2())
+        })
+        .children(processes.into_iter().map(|process| {
+            io_row(
                 v_flex()
-                    .id(process.id)
-                    .role(Role::ListItem)
-                    .aria_label(process.label.clone())
-                    .test_support()
+                    .flex_1()
+                    .min_w_0()
                     .gap_1()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(m.border)
-                    .child(heading(process.label).truncate())
-                    .children(
-                        DIRECTIONS
-                            .into_iter()
-                            .zip(process.rates)
-                            .map(|((_, label), rate)| compact_fact(m, label, transfer_rate(rate))),
-                    )
-            })),
-    )
+                    .child(heading(process.name.clone()).text_sm().truncate())
+                    .child(hint(m, process.pid.clone())),
+            )
+            .id(process.id)
+            .role(Role::ListItem)
+            .aria_label(format!("{} · {}", process.name, process.pid))
+            .test_support()
+            .px_2()
+            .py_2()
+            .border_b_1()
+            .border_color(m.border)
+            .children(
+                [("process-read", "읽기"), ("process-write", "쓰기")]
+                    .into_iter()
+                    .zip(process.rates)
+                    .map(|(direction, rate)| io_rate(m, direction, rate)),
+            )
+        }));
+    process_panel(m)
+        .child(process_header().child(name))
+        .when(has_processes, |d| {
+            d.child(io_headers(
+                m,
+                "프로세스",
+                ["process-read-header", "process-write-header"],
+            ))
+        })
+        .child(inspector)
+}
+
+fn process_panel(m: Metrics) -> Div {
+    v_flex()
+        .min_w_0()
+        .flex_1()
+        .pt_2()
+        .border_t_1()
+        .border_color(m.border)
+}
+
+fn process_header() -> Div {
+    h_flex()
+        .min_w_0()
+        .justify_between()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .child(heading(PROCESS_IO).text_sm().flex_shrink_0())
 }
 
 fn disk_size(bytes: u64) -> String {
@@ -443,33 +530,158 @@ fn disk_size(bytes: u64) -> String {
     )
 }
 
-fn volume(m: Metrics, v: &Volume, name: String) -> impl IntoElement {
-    let capacity = format!(
-        "{} 중 {} 남음",
-        disk_size(v.capacity_bytes),
-        disk_size(v.available_bytes),
-    );
-    fact_with_value(
-        m,
-        name.clone(),
-        number(capacity.clone())
-            .text_sm()
-            .id("storage-volume-capacity")
-            .role(Role::Label)
-            .aria_label(name)
-            .aria_value(capacity)
-            .test_support(),
-    )
-    .id(format!("storage-volume-{}", v.id.0))
+fn startup_volume(m: Metrics, v: &Volume, name: &str) -> impl IntoElement {
+    let available = disk_size(v.available_bytes);
+    let total = disk_size(v.capacity_bytes);
+    let capacity = format!("{total} 중 {available} 남음");
+    let label = if name == STARTUP_VOLUME {
+        name.to_owned()
+    } else {
+        format!("{STARTUP_VOLUME} · {name}")
+    };
+    v_flex()
+        .id(format!("storage-volume-{}", v.id.0))
+        .min_w_0()
+        .gap_2()
+        .py_2()
+        .child(
+            h_flex()
+                .id("storage-volume-capacity")
+                .role(Role::Label)
+                .aria_label(label)
+                .aria_value(capacity)
+                .test_support()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(heading(name.to_owned()).text_sm().truncate())
+                        .child(hint(
+                            m,
+                            if name == STARTUP_VOLUME {
+                                format!("전체 {total}")
+                            } else {
+                                format!("{STARTUP_VOLUME} · 전체 {total}")
+                            },
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .items_baseline()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .child(number(available).text_3xl().line_height(relative(1.1)))
+                        .child(hint(m, "남음")),
+                ),
+        )
+        .when(v.capacity_bytes > 0, |d| {
+            let percent = (100. * v.available_bytes as f64 / v.capacity_bytes as f64) as f32;
+            d.child(
+                Progress::new("storage-free-space")
+                    .large()
+                    .value(percent)
+                    .color(m.storage)
+                    .accessibility_label("시동 디스크 여유 공간"),
+            )
+        })
+}
+
+#[derive(IntoElement)]
+struct OtherVolumes {
+    metrics: Metrics,
+    volumes: Vec<Volume>,
+}
+
+impl RenderOnce for OtherVolumes {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let m = self.metrics;
+        let expanded = window.use_keyed_state("storage-other-volumes-expanded", cx, |_, _| false);
+        let open = *expanded.read(cx);
+        let disclosure = Collapsible::new().open(open).gap_2().items_start().child(
+            Button::new("storage-other-volumes")
+                .ghost()
+                .xsmall()
+                .icon(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .label("다른 볼륨")
+                .aria_expanded(open)
+                .on_click(move |_, window, cx| {
+                    expanded.update(cx, |open, _| *open = !*open);
+                    window.refresh();
+                }),
+        );
+        if !open {
+            return disclosure;
+        }
+
+        disclosure.content(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .child(
+                    volume_line(hint(m, "볼륨"))
+                        .py_1()
+                        .child(capacity_columns(hint(m, "남은 공간"), hint(m, "전체 용량"))),
+                )
+                .children(self.volumes.iter().filter_map(|volume| {
+                    let name = volume.display_name.clone()?;
+                    Some(volume_row(m, volume, name))
+                }))
+                .child(hint(
+                    m,
+                    "같은 APFS 컨테이너의 볼륨은 여유 공간을 공유할 수 있습니다.",
+                )),
+        )
+    }
+}
+
+fn volume_line(name: Div) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap_2()
+        .px_2()
+        .child(name.flex_1().min_w_0().truncate())
+}
+
+fn capacity_columns(available: Div, total: Div) -> Div {
+    h_flex()
+        .min_w_0()
+        .w(relative(0.57))
+        .max_w(rems(16.))
+        .flex_shrink_0()
+        .gap_2()
+        .children([available, total].map(|value| value.flex_1().min_w_0().text_right()))
+}
+
+fn volume_row(m: Metrics, v: &Volume, name: String) -> impl IntoElement {
+    let available = disk_size(v.available_bytes);
+    let total = disk_size(v.capacity_bytes);
+    let capacity = format!("{total} 중 {available} 남음");
+    volume_line(heading(name.clone()).text_sm())
+        .id(format!("storage-volume-{}", v.id.0))
+        .py_2()
+        .border_t_1()
+        .border_color(m.border)
+        .child(
+            capacity_columns(number(available).text_sm(), number(total).text_sm())
+                .id("storage-volume-capacity")
+                .role(Role::Label)
+                .aria_label(name)
+                .aria_value(capacity)
+                .test_support(),
+        )
 }
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::super::{DashboardView, visual::Metrics};
-    use crate::{
-        dashboard_model::Resource,
-        fixtures::{FixtureKind, FixtureStream},
-    };
+    use crate::fixtures::{FixtureKind, FixtureStream};
     use gpui_kit::{
         AppContext, Bounds, ScrollDelta, TestAppContext, WindowBounds, WindowOptions,
         WindowVisibility, point, px, size, test::TestWindowExt,
@@ -492,21 +704,95 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn details_storage_distinguishes_named_peer_from_startup_disk(cx: &mut TestAppContext) {
+    fn details_storage_defaults_to_startup_disk_and_discloses_named_volumes(
+        cx: &mut TestAppContext,
+    ) {
         use crate::dashboard::tests::{open, publish};
         let (handle, view, mut fixture, at) = open(cx);
         publish(cx, &view, &mut fixture, at);
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.press("cmd-7", cx);
-            for (id, name) in [
-                ("storage-volume-1", "시동 디스크"),
-                ("storage-volume-2", "작업용 SSD"),
-            ] {
-                let capacity = window.within(id).find("storage-volume-capacity");
-                assert!(capacity.visible());
-                assert_eq!(capacity.label(), Some(name));
+            window.render_frame(cx);
+            let startup = window
+                .within("storage-volume-1")
+                .find("storage-volume-capacity");
+            assert!(startup.visible());
+            assert_eq!(startup.label(), Some("시동 디스크"));
+            assert_eq!(startup.value(), Some("1 TB 중 600 GB 남음"));
+            assert_eq!(window.find_all("storage-volume-capacity").len(), 1);
+            let gauge = window.find("storage-free-space");
+            assert!(gauge.visible());
+            let bounds = gauge.bounds().scale(window.scale_factor());
+            let ink = Metrics::new(window, cx).storage;
+            let painted = window.painted_quads().into_iter().any(|quad| {
+                quad.background
+                    .as_solid()
+                    .is_some_and(|color| color.a > 0. && color.alpha(1.) == ink.alpha(1.))
+                    && bounds.contains(&quad.bounds.center())
+                    && (quad.bounds.size.width.0 - bounds.size.width.0 * 0.60).abs() <= 1.
+            });
+            assert!(painted, "no 60% fill painted in {bounds:?}");
+
+            window.click("storage-other-volumes", cx);
+            let peer = window
+                .within("storage-volume-2")
+                .find("storage-volume-capacity");
+            assert!(peer.visible());
+            assert_eq!(peer.label(), Some("작업용 SSD"));
+            assert_eq!(peer.value(), Some("1 TB 중 600 GB 남음"));
+            window.click("storage-other-volumes", cx);
+            assert_eq!(window.find_all("storage-volume-capacity").len(), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn details_storage_keyboard_selection_keeps_processes_reachable_at_minimum_width(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::dashboard::tests::{open, publish};
+        const BROWSER: &str = "storage-app:/Fixture/Browser.app";
+        const EDITOR: &str = "storage-app:/Fixture/Editor.app";
+        let (handle, view, mut fixture, at) = open(cx);
+        cx.simulate_window_resize(handle, size(px(720.), px(600.)));
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-7", cx);
+            for _ in 0..10 {
+                if window.find(BROWSER).focused() == Some(true) {
+                    break;
+                }
+                window.press("tab", cx);
             }
+            assert_eq!(window.find(BROWSER).focused(), Some(true));
+            window.press("enter", cx);
+            assert_eq!(window.find(BROWSER).selected(), Some(true));
+            assert_eq!(window.find(BROWSER).focused(), Some(true));
+            let inspector = window.find("storage-process-inspector");
+            assert_eq!(inspector.label(), Some("Browser"));
+            assert!(inspector.bounds().top() >= window.find("logical-io").bounds().bottom());
+            let read = window.within("storage-process-101-1").find("process-read");
+            assert_eq!(read.value(), Some("0.20 MB/s"));
+            assert!(
+                read.visible(),
+                "read {:?}, inspector {:?}, app list {:?}",
+                read.bounds(),
+                inspector.bounds(),
+                window.find("logical-io").bounds(),
+            );
+            assert!(read.bounds().right() <= inspector.bounds().right());
+
+            window.press("tab", cx);
+            assert_eq!(window.find(EDITOR).focused(), Some(true));
+            window.press("space", cx);
+            assert_eq!(window.find(EDITOR).selected(), Some(true));
+            assert_eq!(window.find(BROWSER).selected(), Some(false));
+            assert_eq!(
+                window.find("storage-process-inspector").label(),
+                Some("Editor")
+            );
         })
         .unwrap();
     }
@@ -546,7 +832,7 @@ mod tests {
                 window.render_frame(cx);
                 let title = window.try_find("storage-detail-name")?;
                 let bounds = title.bounds().scale(window.scale_factor());
-                let accent = Metrics::new(window, cx).trace(Resource::Cpu);
+                let accent = Metrics::new(window, cx).storage;
                 window
                     .painted_quads()
                     .into_iter()

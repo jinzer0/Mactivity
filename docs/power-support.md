@@ -32,3 +32,18 @@
 - Dashboard와 Battery의 전력 흐름은 `aligned_to(window)`를 사용해 상태 시각과 일치하는 값만 나란히 표시한다. 일치하지 않는 채널은 `Stale`이 되고 원본은 유지된다. Battery의 독립 측정 채널은 원본 값을 표시한다. 두 IOPS 읽기 사이에 상태가 바뀌거나 직전 표본 대비 공급원·배터리 유무·wake 세대가 바뀌면 해당 숫자는 전환 표본에서 쓰지 않는다. 다음 안정된 읽기에서 재개한다. `NotCharging`만으로 `0 W`를 만들지 않는다.
 
 `cargo test --locked power::`는 결정론적이다. 물리 확인은 별도로 `cargo test --locked power::live_probe -- --ignored --nocapture`를 실행한다. 이 검사는 실행 중 고급 센서를 껐다 켰다가 다시 끈다. `pmset -g batt`는 공급원·잔량·충전 상태 대조용이지 전력계가 아니다.
+
+## CPU·GPU 온도
+
+2026-12-31, Apple M5 Pro `Mac17,8`, macOS `26.7.5` (`25G450`)에서 표준 사용자 권한으로 AppleSMC의 온도 채널을 확인했다. 기존 CPU `PROCESSOR_TEMPERATURE` 요청은 `KERN_FAILURE`와 빈 데이터를 반환했고, 기존 GPU `PerformanceStatistics`에는 `Temperature(C)`가 없었다.
+
+| 범위 | AppleSMC 키 (`flt `, 4바이트, °C) | 실제 표본의 최고값 |
+|---|---|---|
+| CPU | `Tp00`, `Tp04`, `Tp08`, `Tp0C`, `Tp0G`, `Tp0K`, `Tp0O`, `Tp0R`, `Tp0U`, `Tp0X`, `Tp0a`, `Tp0d`, `Tp0g`, `Tp0j`, `Tp0m`, `Tp0p`, `Tp0u`, `Tp0y` | 71.7°C, 75.5°C |
+| 내장 GPU | `Tg0U`, `Tg0X`, `Tg0d`, `Tg0g`, `Tg0j`, `Tg1Y`, `Tg1c` | 61.5°C, 61.8°C |
+
+이 값은 각 구성 요소에서 위에 나열한 센서의 최고 온도다. AppleSMC 경로는 확인한 모델과 OS 빌드에서 세션의 고급 센서를 켤 때만 열린다. 각 채널의 응답 크기와 타입을 확인하고, 모든 채널에서 유효한 값을 읽은 표본에만 최고값을 표시한다. CPU와 GPU는 각각 실제로 읽은 시간 구간을 기록한다. GPU의 `Temperature(C)` 값이 있으면 해당 값을 우선하고, 없으면 고유한 `AGXAcceleratorG17X` 항목의 GPU ID에만 AppleSMC 값을 연결한다.
+
+센서 구분은 [Stats의 M5 매핑](https://github.com/exelban/stats/blob/54a5e2c10af6f51d7cb06f5dd33af5f740d8d03e/Modules/Sensors/values.swift#L549-L577)과 실기기 읽기를 대조했다. 이 기기에서 키가 없었던 `Tg1g`는 제외했다. [Stats의 설명](https://github.com/exelban/stats#sensors-show-incorrect-cpugpu-core-count)처럼 각 키는 온도 센서 구역을 가리킨다. 코어별 온도나 칩 전체 온도로 표시하지 않는다.
+
+`cargo test --locked system::live_probe -- --ignored --nocapture`는 다섯 표본에서 고급 센서를 껐다가 켜고 다시 끈다. 확인된 프로필의 온도가 켜진 표본에서 측정되고 꺼진 표본에서는 AppleSMC를 호출하지 않는지 검사한다.

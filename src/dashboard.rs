@@ -1,3 +1,4 @@
+mod app_icons;
 mod core_motion;
 mod detail;
 mod history;
@@ -19,11 +20,13 @@ pub(crate) mod visual_regression;
 use crate::dashboard_model::{ClockError, DashboardSample, Resource, RingBand, Tab, WindowState};
 use crate::live::Interruption;
 use core_motion::{CoreMotion, fraction};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Disableable, Icon, IconName, Selectable, Sizable,
-    button::{Button, ButtonVariants},
+    Collapsible, Disableable, Icon, Selectable, Sizable,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     h_flex,
     input::{InputEvent, InputState},
+    sidebar::{Sidebar, SidebarItem},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -36,7 +39,9 @@ use metric_motion::{MetricMotion, MetricTransition, RecoveryFade, progress};
 pub(crate) use settings::{ConsentChange, ConsentSettings, MenuChange, MenuSettings, ShowSettings};
 use settings::{SettingsEvent, SettingsPanel, SettingsPresentation, interval_label};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -91,8 +96,11 @@ pub(crate) struct DashboardView {
     leaders_expanded: bool,
     scroll: ScrollHandle,
     app_scroll: ScrollHandle,
+    app_browser_bounds: Rc<Cell<Bounds<Pixels>>>,
+    app_inspector_bounds: Rc<Cell<Bounds<Pixels>>>,
     advanced: bool,
     settings: SettingsPanel,
+    settings_trigger: FocusHandle,
     interval: SampleInterval,
     save_failed: bool,
     menu: Option<MenuSettings>,
@@ -193,6 +201,7 @@ impl DashboardView {
             _motion_preferences: cx.observe_window_activation(window, |this, _, cx| {
                 gpui_kit::base::apply_system_reduce_motion(cx);
                 if cx.reduce_motion() {
+                    this.tab_entered_at = None;
                     this.detail_feedback.clear_cue();
                     this.route_feedback.cancel();
                 }
@@ -201,6 +210,7 @@ impl DashboardView {
                 window,
                 |this, visibility, window, cx| {
                     this.window_visible = visibility.is_visible();
+                    this.tab_entered_at = None;
                     this.detail_feedback.clear_cue();
                     this.route_feedback.cancel();
                     this.history_visibility_changed(cx);
@@ -213,8 +223,11 @@ impl DashboardView {
             leaders_expanded: false,
             scroll: ScrollHandle::new(),
             app_scroll: ScrollHandle::new(),
+            app_browser_bounds: Rc::default(),
+            app_inspector_bounds: Rc::default(),
             advanced: false,
             settings: SettingsPanel::new(cx),
+            settings_trigger: cx.focus_handle(),
             interval,
             save_failed: false,
             menu: None,
@@ -249,6 +262,7 @@ impl DashboardView {
 
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.settings.is_open() {
+            self.tab_entered_at = None;
             self.settings.open(self.interval, window, cx);
             self.detail_feedback.clear_cue();
             self.route_feedback.cancel();
@@ -490,8 +504,7 @@ impl DashboardView {
     fn visible_owners(&self, cx: &App) -> Vec<Owner> {
         match (self.resource(), self.sample()) {
             (Some(r), Some(sample)) if detail::app_browsing_supported(r, sample) => self
-                .state
-                .rows(r, sample, &self.search_for(r).read(cx).value())
+                .displayed_apps(r, sample, &self.search_for(r).read(cx).value())
                 .into_iter()
                 .map(|app| app.owner().clone())
                 .collect(),
@@ -523,9 +536,9 @@ impl DashboardView {
         if !self.settings.is_open() && tab != self.state.tab() {
             self.history.clear();
             self.state.set_tab(tab);
-            self.tab_entered_at = self
-                .allows_motion(cx)
-                .then(|| cx.background_executor().now());
+            self.tab_entered_at =
+                (self.allows_motion(cx) && self.window_visible && window.is_visible())
+                    .then(|| cx.background_executor().now());
             self.detail_feedback.clear_cue();
             self.route_feedback.cancel();
             self.scroll.set_offset(Point::default());
@@ -593,6 +606,7 @@ impl DashboardView {
                     .is_none_or(|sample| detail::app_browsing_supported(resource, sample))
                 {
                     self.inspector.focus(window, cx);
+                    self.reveal_stacked_detail(&self.app_inspector_bounds, window, cx);
                 }
             } else {
                 self.focus_row(&owner, window, cx);
@@ -606,15 +620,21 @@ impl DashboardView {
             if let Some(owner) = self.state.selected_app(resource)
                 && self.focus_row(owner, window, cx)
             {
+                self.reveal_stacked_detail(&self.app_browser_bounds, window, cx);
                 cx.notify();
                 return;
             }
-            self.search_for(resource)
-                .read(cx)
-                .focus_handle(cx)
-                .focus(window, cx);
+            self.focus_app_search(resource, window, cx);
         }
         cx.notify();
+    }
+
+    fn focus_app_search(&self, resource: Resource, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_for(resource)
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        self.reveal_stacked_detail(&self.app_browser_bounds, window, cx);
     }
 
     fn focus_row(&self, owner: &Owner, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -630,6 +650,108 @@ impl DashboardView {
         }
         false
     }
+}
+
+// The sidebar owns rail layout and scrolling. Keep application Buttons inside its
+// item so the same navigation IDs and keyboard focus survive route changes.
+#[derive(Clone)]
+struct DashboardDestinations {
+    view: WeakEntity<DashboardView>,
+    tab: Tab,
+    settings_open: bool,
+    metrics: Metrics,
+}
+
+impl Collapsible for DashboardDestinations {
+    fn is_collapsed(&self) -> bool {
+        false
+    }
+
+    fn collapsed(self, _: bool) -> Self {
+        self
+    }
+}
+
+impl SidebarItem for DashboardDestinations {
+    fn render(self, _: impl Into<ElementId>, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let metrics = self.metrics;
+        v_flex()
+            .gap_1()
+            .children(Tab::ALL.into_iter().map(|target| {
+                let selected = !self.settings_open && target == self.tab;
+                let view = self.view.clone();
+                div()
+                    .when(target == Tab::Cpu, |group| {
+                        group
+                            .mt_2()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(metrics.border)
+                    })
+                    .child(
+                        rail_button(format!("nav-{}", tab_name(target)), metrics, cx)
+                            .disabled(self.settings_open)
+                            .selected(selected)
+                            .accessibility_label(if selected {
+                                format!("{} · 현재 화면", tab_name(target))
+                            } else {
+                                tab_name(target).to_owned()
+                            })
+                            .child(rail_label(
+                                metrics,
+                                tab_icon(target),
+                                tab_name(target),
+                                selected,
+                            ))
+                            .on_click(move |event, window, cx| {
+                                let focused = matches!(event, ClickEvent::Keyboard(_))
+                                    .then(|| window.focused(cx))
+                                    .flatten();
+                                let _ = view.update(cx, |view, cx| {
+                                    view.switch_to(target, window, cx);
+                                    if let Some(focus) = focused {
+                                        focus.focus(window, cx);
+                                    }
+                                });
+                            }),
+                    )
+            }))
+    }
+}
+
+fn rail_button(id: impl Into<ElementId>, metrics: Metrics, cx: &App) -> Button {
+    Button::new(id)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(metrics.rail_text)
+                .hover(metrics.surface)
+                .active(metrics.rail_text.opacity(0.10)),
+        )
+        .rounded(metrics.radius)
+        .w_full()
+        .h_10()
+        .px_2()
+}
+
+fn rail_label(metrics: Metrics, icon: IconName, text: &'static str, selected: bool) -> Div {
+    h_flex()
+        .w_full()
+        .gap_2()
+        .when(selected, |row| row.font_weight(FontWeight::SEMIBOLD))
+        .child(
+            div()
+                .size_6()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(icon).size_4().text_color(if selected {
+                    metrics.rail_text
+                } else {
+                    metrics.muted
+                })),
+        )
+        .child(text)
 }
 
 impl Render for DashboardView {
@@ -655,29 +777,8 @@ impl Render for DashboardView {
             (Tab::Dashboard, sample) => self
                 .overview(sample, narrow, metrics, cx)
                 .into_any_element(),
-            (Tab::Battery, sample) => {
-                let sensor_off = !self.advanced
-                    && sample
-                        .and_then(DashboardSample::power)
-                        .is_some_and(|power| {
-                            power.reading(PowerPoint::WholeMacConsumption).value
-                                == Observation::Missing(Missing::Disabled)
-                        });
-                v_flex()
-                    .gap_2()
-                    .when(sensor_off, |page| {
-                        page.child(self.sensor_settings_route(
-                            metrics,
-                            "Mac 소비 전력을 측정하려면 추가 측정을 켜세요.",
-                            cx,
-                        ))
-                    })
-                    .child(overview::battery(
-                        self,
-                        narrow,
-                        metrics,
-                        self.allows_motion(cx),
-                    ))
+            (Tab::Battery, _) => {
+                overview::battery(self, narrow, metrics, self.allows_motion(cx), cx)
                     .into_any_element()
             }
             (Tab::Network | Tab::Storage, _) if self.interruption.is_some() => {
@@ -696,65 +797,100 @@ impl Render for DashboardView {
                 .resource_page(
                     self.resource().expect("three resource tabs"),
                     sample,
-                    metrics.inspector_stacked(window),
+                    detail::inspector_stacked(window),
                     metrics,
                     cx,
                 )
                 .into_any_element(),
         };
-        let rail = v_flex()
-            .w(visual::RAIL_WIDTH)
+        let rail = div()
+            .id("dashboard-navigation")
+            .role(Role::Navigation)
+            .aria_label("화면 이동")
             .flex_shrink_0()
             .min_h_0()
-            .gap_1()
-            .p_3()
-            .bg(metrics.rail)
-            .text_color(metrics.rail_text)
-            .border_r_1()
-            .border_color(metrics.border)
             .child(
-                h_flex()
-                    .gap_2()
-                    .px_2()
-                    .py_3()
-                    .child(
-                        Icon::new(assets::IconName::Activity)
-                            .size_6()
-                            .text_color(metrics.trace(Resource::Cpu)),
-                    )
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .child("Mactivity"),
-                    ),
-            )
-            .children(Tab::ALL.into_iter().map(|target| {
-                Button::new(format!("nav-{}", tab_name(target)))
-                    .ghost()
-                    .disabled(self.settings.is_open())
-                    .w_full()
-                    .selected(target == tab)
-                    .when(target == tab, |b| {
-                        b.bg(metrics.trace(Resource::Cpu).opacity(0.14))
-                    })
-                    .accessibility_label(tab_name(target))
-                    .child(
+                Sidebar::new("dashboard-sidebar")
+                    .collapsible(false)
+                    .w(visual::RAIL_WIDTH)
+                    .bg(metrics.rail)
+                    .text_color(metrics.rail_text)
+                    .border_color(metrics.border)
+                    .header(
                         h_flex()
                             .w_full()
                             .gap_2()
-                            .child(Icon::new(tab_icon(target)).size_4())
-                            .child(tab_name(target)),
+                            .px_2()
+                            .py_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size_8()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Icon::new(IconName::Activity)
+                                            .size_5()
+                                            .text_color(metrics.accent),
+                                    ),
+                            )
+                            .child(div().font_weight(FontWeight::BOLD).child("Mactivity")),
                     )
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.switch_to(target, window, cx)),
-                    )
-            }));
-        let status = match (self.interruption, self.latest.as_deref()) {
-            (Some(reason), _) => Some(reason.message()),
-            (None, None) => Some("측정 중"),
-            (None, Some(Err(_))) => Some("갱신 지연"),
-            (None, Some(Ok(_))) => None,
+                    .child(DashboardDestinations {
+                        view: cx.entity().downgrade(),
+                        tab,
+                        settings_open: self.settings.is_open(),
+                        metrics,
+                    })
+                    .footer(
+                        div()
+                            .w_full()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(metrics.border)
+                            .child(
+                                rail_button("open-dashboard-settings", metrics, cx)
+                                    .track_focus(&self.settings_trigger)
+                                    .tab_stop(!self.settings.is_open())
+                                    .selected(self.settings.is_open())
+                                    .aria_expanded(self.settings.is_open())
+                                    .accessibility_label("설정…")
+                                    .tooltip_with_action(
+                                        "설정 열기",
+                                        &ShowSettings,
+                                        Some("MactivityDashboard"),
+                                    )
+                                    .child(rail_label(
+                                        metrics,
+                                        IconName::Settings,
+                                        "설정…",
+                                        self.settings.is_open(),
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !this.settings.is_open() {
+                                            this.settings_trigger.focus(window, cx);
+                                            this.open_settings(window, cx);
+                                        }
+                                    })),
+                            ),
+                    ),
+            );
+        let status = if self.settings.is_open() {
+            None
+        } else {
+            match (self.interruption, self.latest.as_deref()) {
+                (Some(reason @ Interruption::Stopped), _) => {
+                    Some((reason.message(), None, metrics.high))
+                }
+                (Some(Interruption::Delayed(_)), _) | (None, Some(Err(_))) => Some((
+                    Interruption::Delayed(None).message(),
+                    Some("새 측정값이 도착하면 표시됩니다."),
+                    metrics.caution,
+                )),
+                (None, None) => Some(("새 측정값을 기다리는 중", None, metrics.muted)),
+                (None, Some(Ok(_))) => None,
+            }
         };
         let cadence = interval_label(self.interval);
         let settings = self.settings.render(
@@ -764,40 +900,77 @@ impl Render for DashboardView {
                 .with_consent(self.consent),
             cx.listener(Self::settings_event),
         );
-        let header = h_flex()
+        let header = v_flex()
             .flex_shrink_0()
-            .gap_3()
-            .justify_between()
-            .px_6()
-            .pt_3()
-            .when(!metrics.compact, |d| d.px_7().pt_6())
-            .child(title(if self.settings.is_open() {
-                "설정"
-            } else {
-                tab_name(tab)
-            }))
-            .child(
-                hint(metrics, format!("{cadence} 간격"))
-                    .id("sampling-interval")
-                    .role(Role::Label)
-                    .aria_value(cadence)
-                    .test_support(),
-            );
-        let mut content = v_flex()
             .gap_2()
             .px_6()
-            .pt_2()
-            .pb_3()
-            .when(!metrics.compact, |d| d.gap_5().px_7().pt_5().pb_6());
-        if let Some(status) = status {
-            content = content.child(
-                hint(metrics, status)
-                    .id("sample-status")
-                    .role(Role::Status)
-                    .aria_label(status)
-                    .test_support(),
-            );
-        }
+            .py_3()
+            .when(!metrics.compact, |d| d.px_7().pt_5())
+            .bg(metrics.background)
+            .border_b_1()
+            .border_color(metrics.border)
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_x_3()
+                    .gap_y_1()
+                    .justify_between()
+                    .child(title(if self.settings.is_open() {
+                        "설정"
+                    } else {
+                        tab_name(tab)
+                    }))
+                    .child(
+                        h_flex()
+                            .id("sampling-interval")
+                            .role(Role::Label)
+                            .aria_label("갱신 간격")
+                            .aria_value(cadence)
+                            .test_support()
+                            .gap_2()
+                            .py_1()
+                            .text_color(metrics.muted)
+                            .text_sm()
+                            .when(!self.settings.is_open() && live.is_some(), |cadence| {
+                                cadence.child(
+                                    h_flex()
+                                        .id("live-measurements")
+                                        .role(Role::Status)
+                                        .aria_label("실시간")
+                                        .test_support()
+                                        .gap_1p5()
+                                        .pr_2()
+                                        .border_r_1()
+                                        .border_color(metrics.border)
+                                        .text_color(metrics.text)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(div().size_1p5().rounded_full().bg(metrics.normal))
+                                        .child("실시간"),
+                                )
+                            })
+                            .child(format!("{cadence} 간격")),
+                    ),
+            )
+            .when_some(status, |header, (label, detail, color)| {
+                header.child(
+                    h_flex()
+                        .id("sample-status")
+                        .role(Role::Status)
+                        .aria_label(label)
+                        .when_some(detail, |status, detail| status.aria_description(detail))
+                        .test_support()
+                        .gap_2()
+                        .py_1()
+                        .child(div().size_1p5().flex_shrink_0().rounded_full().bg(color))
+                        .child(hint(
+                            metrics,
+                            detail.map_or_else(
+                                || label.to_owned(),
+                                |detail| format!("{label} · {detail}"),
+                            ),
+                        )),
+                )
+            });
         let tab_progress = self
             .tab_entered_at
             .filter(|_| self.allows_motion(cx) && window.is_visible())
@@ -805,24 +978,33 @@ impl Render for DashboardView {
                 progress(
                     start,
                     cx.background_executor().now(),
-                    Duration::from_millis(130),
+                    Duration::from_millis(180),
                 )
             });
-        content = content.child(
-            div()
-                .relative()
-                .child(page)
-                .when_some(tab_progress, |body, t| {
-                    body.opacity(1. - 0.24 * (1. - t).powi(2)).child(
-                        canvas(
-                            |_, window, _| window.request_animation_frame(),
-                            |_, (), _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                }),
-        );
+        let content = v_flex()
+            .gap_2()
+            .px_6()
+            .pt_3()
+            .pb_3()
+            .when(!metrics.compact, |d| d.px_7().pt_4().pb_6())
+            .child(
+                div()
+                    .relative()
+                    .child(page)
+                    .when_some(tab_progress, |body, t| {
+                        let remaining = (1. - t).powi(3);
+                        body.top(rems(0.375 * remaining))
+                            .opacity(1. - 0.20 * remaining)
+                            .child(
+                                canvas(
+                                    |_, window, _| window.request_animation_frame(),
+                                    |_, (), _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                    }),
+            );
         h_flex()
             .id("dashboard-view")
             .track_focus(&self.focus)
@@ -854,10 +1036,7 @@ impl Render for DashboardView {
                         .sample()
                         .is_some_and(|sample| detail::app_browsing_supported(resource, sample))
                 {
-                    this.search_for(resource)
-                        .read(cx)
-                        .focus_handle(cx)
-                        .focus(win, cx);
+                    this.focus_app_search(resource, win, cx);
                 }
             }))
             .size_full()
@@ -901,7 +1080,7 @@ fn tab_icon(tab: Tab) -> IconName {
     match tab {
         Tab::Dashboard => IconName::LayoutDashboard,
         Tab::Cpu => IconName::Cpu,
-        Tab::Gpu => IconName::Frame,
+        Tab::Gpu => IconName::Microchip,
         Tab::Ram => IconName::MemoryStick,
         Tab::Battery => IconName::Battery,
         Tab::Network => IconName::Network,
@@ -1048,7 +1227,12 @@ mod tests {
         let resources = [
             ("cmd-2", "CPU", ["24%", "3%"], ["6%", "32%"]),
             ("cmd-3", "GPU", ["12 ms/s", "2 ms/s"], ["3 ms/s", "20 ms/s"]),
-            ("cmd-4", "RAM", ["1 GB", "2 GB"], ["3 GB", "800 MB"]),
+            (
+                "cmd-4",
+                "RAM",
+                ["953.7 MB", "1.9 GB"],
+                ["2.8 GB", "762.9 MB"],
+            ),
         ];
         for (index, (key, title, steady, crossover)) in resources.into_iter().enumerate() {
             let now = at + Duration::from_secs(2 * index as u64);
@@ -1426,6 +1610,141 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn rail_tab_order_and_settings_preserve_local_focus(cx: &mut TestAppContext) {
+        let (window, _, _, _) = open(cx);
+        cx.simulate_window_resize(window, size(px(720.), px(600.)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("tab", cx);
+            assert_eq!(window.find("nav-대시보드").focused(), Some(true));
+            window.press("tab", cx);
+            assert_eq!(window.find("nav-CPU").focused(), Some(true));
+            window.press("enter", cx);
+            assert_eq!(window.find("view-title").label(), Some("CPU"));
+            assert_eq!(window.find("nav-CPU").label(), Some("CPU · 현재 화면"));
+            assert_eq!(window.find("nav-CPU").focused(), Some(true));
+            window.press("tab", cx);
+            assert_eq!(window.find("nav-GPU").focused(), Some(true));
+
+            let settings = window.find("open-dashboard-settings");
+            assert_eq!(settings.label(), Some("설정…"));
+            assert!(settings.visible());
+            assert!(settings.bounds().bottom() <= window.viewport_size().height);
+            window.click("open-dashboard-settings", cx);
+            assert_eq!(window.find("view-title").label(), Some("설정"));
+            assert!(window.find("interval-settings").visible());
+            window.press("escape", cx);
+            assert_eq!(window.find("view-title").label(), Some("CPU"));
+            assert_eq!(window.find("open-dashboard-settings").focused(), Some(true));
+            window.press("enter", cx);
+            assert!(window.find("interval-settings").visible());
+            window.press("escape", cx);
+            window.press("cmd-,", cx);
+            assert!(window.find("interval-settings").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dashboard_entry_settles_and_does_not_replay_after_hiding(cx: &mut TestAppContext) {
+        use gpui_kit::WindowVisibility;
+
+        let (window, view, _, _) = open(cx);
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let entering = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.press("cmd-2", cx);
+                window.press("cmd-1", cx);
+                window.find("overview-CPU").bounds().top()
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        let settled = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("overview-CPU").bounds().top()
+            })
+            .unwrap();
+        assert!(
+            entering > settled,
+            "entry should move toward its resting position"
+        );
+
+        cx.update(|cx| cx.set_reduce_motion(true));
+        cx.update_window(window, |_, window, cx| {
+            window.press("cmd-2", cx);
+            window.press("cmd-1", cx);
+            assert_eq!(window.find("overview-CPU").bounds().top(), settled);
+        })
+        .unwrap();
+
+        cx.update(|cx| cx.set_reduce_motion(false));
+        cx.update_window(window, |_, window, cx| window.press("cmd-2", cx))
+            .unwrap();
+        assert!(cx.update(|cx| view.read(cx).tab_entered_at.is_some()));
+        cx.simulate_window_visibility_change(window, WindowVisibility::Hidden);
+        cx.simulate_window_visibility_change(window, WindowVisibility::Visible);
+        assert!(cx.update(|cx| view.read(cx).tab_entered_at.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn measurement_status_describes_waiting_delay_and_recovery(cx: &mut TestAppContext) {
+        use crate::live::Interruption;
+
+        let (window, view, mut fixture, at) = open(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("sample-status").label(),
+                Some("새 측정값을 기다리는 중")
+            );
+            assert!(window.try_find("live-measurements").is_none());
+        })
+        .unwrap();
+        publish(cx, &view, &mut fixture, at);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("cpu-ring").label().unwrap().contains("40%"));
+            assert_eq!(window.find("live-measurements").label(), Some("실시간"));
+        })
+        .unwrap();
+        for (transition, label, detail) in [
+            (None, "새 측정값을 기다리는 중", None),
+            (
+                Some(Interruption::Delayed(None)),
+                "갱신 지연",
+                Some("새 측정값이 도착하면 표시됩니다."),
+            ),
+            (
+                Some(Interruption::Stopped),
+                "수집 중단 · Mactivity를 종료한 뒤 다시 여세요.",
+                None,
+            ),
+        ] {
+            cx.update(|cx| view.update(cx, |view, cx| view.clear_live(transition, cx)));
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let status = window.find("sample-status");
+                assert_eq!(status.label(), Some(label));
+                assert_eq!(status.description(), detail);
+                assert!(window.try_find("live-measurements").is_none());
+                assert!(status.bounds().bottom() <= window.find("overview-CPU").bounds().top());
+                assert!(!window.find("cpu-ring").label().unwrap().contains("40%"));
+            })
+            .unwrap();
+        }
+        publish(cx, &view, &mut fixture, at + Duration::from_secs(1));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("sample-status").is_none());
+            assert_eq!(window.find("live-measurements").label(), Some("실시간"));
+            assert!(window.find("cpu-ring").label().unwrap().contains("42%"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn keyboard_inspects_app_keeps_selection_on_publication_and_returns_focus(
         cx: &mut TestAppContext,
     ) {
@@ -1515,7 +1834,7 @@ mod tests {
         let stamp = Stamp { at, epoch: 1 };
         let mut native = fixture_native(&mut fixture, stamp);
         for reading in &mut native.system.sensors {
-            if reading.scope == SensorScope::Cpu {
+            if matches!(reading.scope, SensorScope::Cpu | SensorScope::Gpu(_)) {
                 reading.value = Observation::Missing(Missing::Disabled);
             }
         }
@@ -1524,7 +1843,8 @@ mod tests {
             .unwrap();
         let mut power = base.power().unwrap().raw().clone();
         power.sensors = SensorAccess::Off;
-        power.consumption.value = Observation::Missing(Missing::Disabled);
+        power.consumption.value = Observation::Missing(Missing::Unsupported);
+        power.input.value = Observation::Missing(Missing::Disabled);
         let native = ProducerFrame::new(stamp)
             .with_system(Observation::Measured(native))
             .with_power(power)
@@ -1546,16 +1866,14 @@ mod tests {
             window.press("cmd-2", cx);
             assert!(window.try_find("app-row:/Fixture/Editor.app").is_none());
             assert!(window.try_find("advanced-sensors").is_none());
+            assert!(window.find("enable-temperature").visible());
+            window.press("cmd-5", cx);
             window.click("open-sensor-settings", cx);
             assert_eq!(window.find("advanced-sensors").checked(), Some(false));
             assert_eq!(
                 window.find("advanced-sensors-reset").label(),
                 Some("앱을 종료하면 꺼집니다.")
             );
-            window.press("escape", cx);
-            assert!(window.try_find("advanced-sensors").is_none());
-            window.press("cmd-5", cx);
-            window.click("open-sensor-settings", cx);
             assert_eq!(
                 window.find("advanced-sensors").label(),
                 Some("온도·전력 추가 측정")
@@ -1564,12 +1882,56 @@ mod tests {
                 window.press("tab", cx);
             }
             assert_eq!(window.find("advanced-sensors").focused(), Some(true));
-            window.press("space", cx);
-            assert_eq!(window.find("advanced-sensors").checked(), Some(true));
             window.press("escape", cx);
-            assert!(window.try_find("open-sensor-settings").is_none());
+            assert!(window.try_find("advanced-sensors").is_none());
+            window.press("cmd-3", cx);
+            window.click("enable-temperature", cx);
+            assert!(window.try_find("enable-temperature").is_none());
+            assert_eq!(
+                window.find("temperature-status").label(),
+                Some("온도 측정 중")
+            );
+            window.press("cmd-2", cx);
+            assert!(window.try_find("enable-temperature").is_none());
+            assert_eq!(
+                window.find("temperature-status").label(),
+                Some("온도 측정 중")
+            );
             window.press("cmd-,", cx);
             assert_eq!(window.find("advanced-sensors").checked(), Some(true));
+            window.press("escape", cx);
+        })
+        .unwrap();
+        let stamp = Stamp {
+            at: at + Duration::from_secs(1),
+            ..stamp
+        };
+        let mut native = fixture_native(&mut fixture, stamp);
+        for reading in &mut native.system.sensors {
+            match reading.scope {
+                SensorScope::Cpu => {
+                    reading.source = "AppleSMC:CPU thermal zones (max)".into();
+                    reading.value = Observation::Measured(72.);
+                }
+                SensorScope::Gpu(_) => {
+                    reading.source = "AppleSMC:GPU thermal zones (max)".into();
+                    reading.value = Observation::Measured(61.);
+                }
+                _ => {}
+            }
+        }
+        let frame = ProducerFrame::new(stamp).with_system(Observation::Measured(native));
+        let sample = Arc::new(DashboardStream::default().present(frame));
+        cx.update(|cx| view.update(cx, |view, cx| view.update_snapshot(sample, cx)));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for (key, value) in [("cmd-2", "72 °C"), ("cmd-3", "61 °C")] {
+                window.press(key, cx);
+                let temperature = window.find("temperature-reading");
+                assert_eq!(temperature.label(), Some("센서 최고 온도"));
+                assert_eq!(temperature.value(), Some(value));
+                assert!(window.try_find("temperature-status").is_none());
+            }
         })
         .unwrap();
         cx.update(|cx| {
@@ -2186,7 +2548,13 @@ mod tests {
                     let metric = app.find("app-metric");
                     assert_eq!(name.label(), Some(NAME));
                     assert_eq!(metric.label(), Some("24%"));
-                    assert!(metric.visible() && name.bounds().right() <= metric.bounds().left());
+                    assert!(
+                        metric.visible() && name.bounds().right() <= metric.bounds().left(),
+                        "at width {width}: name {:?}, metric {:?}, metric visible = {}",
+                        name.bounds(),
+                        metric.bounds(),
+                        metric.visible()
+                    );
                     assert!(metric.bounds().right() <= px(width));
                     window.click(row.clone(), cx);
                     assert_eq!(window.find("process-inspector").focused(), Some(true));
@@ -2214,7 +2582,7 @@ mod tests {
                 window.render_frame(cx);
                 window.press("cmd-5", cx);
                 for ((channel, label), reading) in [
-                    ("battery-dc-input", "어댑터 입력"),
+                    ("battery-dc-input", "어댑터 DC 입력"),
                     ("battery-consumption", "Mac 소비전력"),
                     ("battery-flow", "배터리 충·방전"),
                 ]
@@ -2366,6 +2734,11 @@ mod tests {
         let (handle, view, mut fixture, at) = open(cx);
         let stamp = Stamp { at, epoch: 1 };
         let mut native = fixture_native(&mut fixture, stamp);
+        let mut internal = native.volumes.detail[0].clone();
+        internal.id = mactivity::system::VolumeId(3);
+        internal.startup_data = false;
+        internal.display_name = None;
+        native.volumes.detail.push(internal);
         native.transfers.push(fixture_transfer(
             TransferScope::PhysicalDevice(7),
             stamp,
@@ -2380,8 +2753,15 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.press("cmd-7", cx);
-            let capacities = window.find_all("storage-volume-capacity");
-            assert_eq!(capacities.len(), 2, "one capacity row per mounted volume");
+            assert_eq!(window.find_all("storage-volume-capacity").len(), 1);
+            assert!(
+                window
+                    .within("storage-volume-1")
+                    .find("storage-volume-capacity")
+                    .visible()
+            );
+            window.click("storage-other-volumes", cx);
+            assert_eq!(window.find_all("storage-volume-capacity").len(), 2);
             for id in ["storage-volume-1", "storage-volume-2"] {
                 assert_eq!(
                     window.within(id).find("storage-volume-capacity").value(),

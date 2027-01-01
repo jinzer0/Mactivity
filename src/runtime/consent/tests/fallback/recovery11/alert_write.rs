@@ -33,7 +33,7 @@ fn recovery13_alert_write_after_recovery(cx: &mut TestAppContext) {
     next_write(cx, &receipts);
     let recovered = restored_panels(cx, window);
     for ((resource, rows, status), (expected_resource, expected_reading)) in
-        recovered.iter().zip([("CPU", "90%"), ("RAM", "8 GB")])
+        recovered.iter().zip([("CPU", "90%"), ("RAM", "7.5 GB")])
     {
         assert_eq!(resource.as_deref(), Some(expected_resource));
         assert!(
@@ -138,7 +138,7 @@ fn recovery14_enable_after_recovery(cx: &mut TestAppContext) {
     );
     let recovered = restored_panels(cx, window);
     for ((resource, rows, status), (expected_resource, expected_reading)) in
-        recovered.iter().zip([("CPU", "90%"), ("RAM", "8 GB")])
+        recovered.iter().zip([("CPU", "90%"), ("RAM", "7.5 GB")])
     {
         assert_eq!(resource.as_deref(), Some(expected_resource));
         assert!(

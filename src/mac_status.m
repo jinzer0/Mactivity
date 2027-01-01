@@ -20,6 +20,7 @@
 
 static NSStatusItem *status_item;
 static MactivityStatusTarget *status_target;
+static NSMenuItem *status_summary;
 static NSMenuItem *status_detail;
 static NSMenuItem *mini_action;
 
@@ -59,8 +60,11 @@ int32_t mactivity_status_render(uint64_t token, const char *title, const char *d
             status_target.token = token;
             NSMenu *menu = [NSMenu new];
             menu.autoenablesItems = NO;
+            status_summary = [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
+            status_summary.enabled = NO;
             status_detail = [menu addItemWithTitle:@"" action:NULL keyEquivalent:@""];
             status_detail.enabled = NO;
+            [menu addItem:NSMenuItem.separatorItem];
             add_action(menu, @"대시보드 열기", 1);
             mini_action = add_action(menu, @"미니 창 열기", 2);
             add_action(menu, @"설정…", 3);
@@ -71,8 +75,14 @@ int32_t mactivity_status_render(uint64_t token, const char *title, const char *d
             return MS_UNAVAILABLE;
         }
 
+        NSString *summary = [NSString stringWithFormat:@"Mactivity · %@", label];
         status_item.button.title = label;
-        status_item.button.toolTip = explanation ?: label;
+        status_item.button.toolTip = explanation
+            ? [NSString stringWithFormat:@"%@ · %@", summary, explanation]
+            : summary;
+        status_item.button.accessibilityLabel = summary;
+        status_item.button.accessibilityHelp = explanation;
+        status_summary.title = summary;
         status_detail.title = explanation ?: @"";
         status_detail.hidden = !explanation.length;
         mini_action.title = mini_open ? @"미니 창 닫기" : @"미니 창 열기";
@@ -86,6 +96,7 @@ void mactivity_status_remove(uint64_t token) {
         status_item.menu = nil;
         [NSStatusBar.systemStatusBar removeStatusItem:status_item];
         status_item = nil;
+        status_summary = nil;
         status_detail = nil;
         mini_action = nil;
         status_target = nil;

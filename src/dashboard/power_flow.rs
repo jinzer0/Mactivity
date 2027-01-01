@@ -1,13 +1,13 @@
-use super::visual::Metrics;
-use crate::dashboard_model::Resource;
+use super::visual::{Metrics, hint};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
 use mactivity::power::Flow;
 use std::time::Duration;
 
-const FLOW_HEIGHT: Rems = Rems(6.);
+const FLOW_HEIGHT: Rems = Rems(4.5);
 const TRACK_STROKE: Pixels = px(2.);
+const ARROW_LENGTH: Pixels = px(5.);
 const LIGHT_SPEED: f32 = 145.;
 const MARKER_SIZE: Pixels = px(12.);
 const MARKER: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">
@@ -29,6 +29,10 @@ const CHARGE: &[Point<f32>] = &[
     BATTERY,
 ];
 
+fn route_color(m: Metrics, route: &[Point<f32>]) -> Hsla {
+    if route == INLET { m.accent } else { m.power }
+}
+
 fn paths(flow: Flow) -> &'static [&'static [Point<f32>]] {
     match flow {
         Flow::Unknown => &[],
@@ -41,59 +45,82 @@ fn paths(flow: Flow) -> &'static [&'static [Point<f32>]] {
 
 pub(super) fn diagram(m: Metrics, flow: Flow, animate: bool) -> Div {
     let routes = paths(flow);
-    let color = m.trace(Resource::Cpu);
+    let nodes = [
+        (
+            ADAPTER,
+            if flow == Flow::UpsToMac {
+                IconName::Zap
+            } else {
+                IconName::Plug
+            },
+            if flow == Flow::UpsToMac {
+                "UPS"
+            } else {
+                "어댑터"
+            },
+            m.accent,
+        ),
+        (MAC, IconName::Laptop, "Mac", m.accent),
+        (BATTERY, IconName::Battery, "배터리", m.power),
+    ];
     v_flex()
-        .relative()
-        .h(if m.compact { rems(3.75) } else { FLOW_HEIGHT })
-        .justify_center()
+        .min_w_0()
+        .pb_2()
         .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, (), window, _| {
-                    for route in routes {
-                        paint_track(window, bounds, route, color.opacity(0.65));
-                    }
-                },
-            )
-            .absolute()
-            .size_full(),
-        )
-        .children(animate.then(|| {
-            // Keep the telemetry view static between samples. GPUI moves these sprites
-            // in the last scene rather than laying out the dashboard on every tick.
-            container_query(move |size, window, _| {
-                let mut layer = div().size_full();
-                if window.is_visible() {
-                    layer = layer.children(
-                        routes
-                            .iter()
-                            .filter_map(|route| light_lane(route, size, color)),
-                    );
-                }
-                layer
-            })
-            .absolute()
-        }))
-        .child(
-            h_flex().children(
-                [IconName::Plug, IconName::Laptop, IconName::Battery].map(|icon| {
+            v_flex()
+                .relative()
+                .h(if m.compact { rems(3.375) } else { FLOW_HEIGHT })
+                .justify_center()
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            for route in routes {
+                                paint_track(window, bounds, route, route_color(m, route));
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .children((animate && !routes.is_empty()).then(|| {
+                    // GPUI moves the markers in the retained scene between telemetry updates.
+                    container_query(move |size, window, _| {
+                        let mut layer = div().size_full();
+                        if window.is_visible() {
+                            layer = layer.children(routes.iter().filter_map(|route| {
+                                light_lane(route, size, route_color(m, route))
+                            }));
+                        }
+                        layer
+                    })
+                    .absolute()
+                }))
+                .child(h_flex().children(nodes.iter().map(|(at, icon, _, color)| {
+                    let active = routes
+                        .iter()
+                        .any(|route| route.first() == Some(at) || route.last() == Some(at));
                     h_flex().flex_1().min_w_0().justify_center().child(
                         h_flex()
-                            .size(if m.compact { rems(2.5) } else { rems(4.) })
+                            .size(if m.compact { rems(2.125) } else { rems(2.75) })
                             .justify_center()
                             .rounded_lg()
-                            .border_1()
-                            .border_color(m.border)
                             .bg(m.background)
-                            .child(Icon::new(icon).size(if m.compact {
-                                rems(1.5)
-                            } else {
-                                rems(2.375)
-                            })),
+                            .child(
+                                Icon::new(*icon)
+                                    .size(if m.compact { rems(1.125) } else { rems(1.5) })
+                                    .text_color(if active { *color } else { m.muted }),
+                            ),
                     )
-                }),
-            ),
+                }))),
         )
+        .child(h_flex().children(nodes.map(|(_, _, label, _)| {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .justify_center()
+                .child(hint(m, label))
+        })))
 }
 
 fn paint_track(window: &mut Window, bounds: Bounds<Pixels>, route: &[Point<f32>], color: Hsla) {
@@ -105,7 +132,18 @@ fn paint_track(window: &mut Window, bounds: Bounds<Pixels>, route: &[Point<f32>]
         path.line_to(at(vertex));
     }
     if let Ok(path) = path.build() {
-        window.paint_path(path, color);
+        window.paint_path(path, color.opacity(0.48));
+    }
+    if let Some((from, to)) = light_segment(route) {
+        let mut path = PathBuilder::stroke(TRACK_STROKE);
+        let middle = at(point((from.x + to.x) / 2., from.y));
+        let back = ARROW_LENGTH * (from.x - to.x).signum();
+        path.move_to(middle + point(back, -ARROW_LENGTH));
+        path.line_to(middle);
+        path.line_to(middle + point(back, ARROW_LENGTH));
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
     }
 }
 

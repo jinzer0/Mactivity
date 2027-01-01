@@ -77,24 +77,36 @@ fn paired_transfer_scale_draws_half_height_zero_and_missing_distinctly(cx: &mut 
                     .find(|trace| trace.label() == Some(range.as_str()))
                     .unwrap_or_else(|| panic!("{pair}: expected {range}"))
             });
-            let accent = Metrics::new(window, cx).trace(Resource::Cpu);
-            let dots = |trace: &gpui_kit::test::ElementSnapshot| {
-                let bounds = trace.bounds().scale(window.scale_factor());
+            let m = Metrics::new(window, cx);
+            let [read_color, write_color] = if shortcut == "cmd-7" {
+                [m.storage; 2]
+            } else {
+                [m.network, m.trace(Resource::Gpu)]
+            };
+            let dots = |trace: &gpui_kit::test::ElementSnapshot, accent: gpui_kit::Hsla| {
+                let scale = window.scale_factor();
+                let bounds = trace.bounds().scale(scale);
                 let mut points: Vec<_> = window
                     .painted_quads()
                     .into_iter()
                     .filter(|quad| {
-                        quad.background.as_solid().is_some_and(|color| {
-                            color.a > 0. && color.alpha(1.) == accent.alpha(1.)
-                        }) && bounds.contains(&quad.bounds.center())
+                        let diameter = quad.bounds.size.width;
+                        [px(3.).scale(scale), px(5.).scale(scale)].contains(&diameter)
+                            && quad.bounds.size.height == diameter
+                            && quad.background.as_solid().is_some_and(|color| {
+                                color.a > 0. && color.alpha(1.) == accent.alpha(1.)
+                            })
+                            && bounds.contains(&quad.bounds.center())
                     })
                     .map(|quad| quad.bounds.center())
                     .collect();
                 points.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
+                // GPUI may split one rounded marker into quads with distinct clip masks.
+                points.dedup();
                 points
             };
-            let read = dots(incoming);
-            let write = dots(outgoing);
+            let read = dots(incoming, read_color);
+            let write = dots(outgoing, write_color);
             assert_eq!(read.len(), 2, "{pair}: peak and zero must be isolated");
             assert_eq!(write.len(), 1, "{pair}: missing must not paint a zero");
             let local_y = |trace: &gpui_kit::test::ElementSnapshot, y| {

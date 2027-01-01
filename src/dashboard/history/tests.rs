@@ -160,9 +160,21 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
             win.find("history-live").label(),
             Some("실시간으로 돌아가기")
         );
-        win.click("history-60", cx);
+        assert_eq!(win.find("history-next").disabled(), Some(true));
+        win.click("history-previous", cx);
     })
     .unwrap();
+    cx.run_until_parked();
+    let previous_clock = cx
+        .update_window(window, |_, win, cx| {
+            win.render_frame(cx);
+            let clock = win.find("history-time").value().unwrap().to_owned();
+            assert_ne!(clock, expected_clock);
+            assert_eq!(win.find("history-total").value(), Some("90%"));
+            win.click("history-60", cx);
+            clock
+        })
+        .unwrap();
     cx.run_until_parked();
     cx.update_window(window, |_, win, cx| {
         win.render_frame(cx);
@@ -174,6 +186,11 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
             win.find("history-end").value(),
             Some(expected_clock.as_str())
         );
+        assert_eq!(
+            win.find("history-time").value(),
+            Some(previous_clock.as_str())
+        );
+        assert_eq!(win.find("history-total").value(), Some("90%"));
         win.click("history-open:/Fixture/Browser.app", cx);
         let inspector = win.find("process-inspector");
         assert_eq!(inspector.label(), Some("Browser"));
@@ -307,7 +324,7 @@ fn diagnosis_time_cursor(cx: &mut TestAppContext) {
         assert_eq!(win.find("history-total").value(), Some("50%"));
         assert_eq!(
             win.find("history-leader:/Fixture/Browser.app").value(),
-            Some("3 GB")
+            Some("2.8 GB")
         );
     })
     .unwrap();

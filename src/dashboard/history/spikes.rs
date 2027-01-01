@@ -1,12 +1,14 @@
 use super::{
-    DashboardView, Instant, Resource, SystemTime, expiry::expires, local_time, time_of_day,
+    CollapseSpikeSummaries, DashboardView, Entry, HISTORY_SPAN, Instant, Resource,
+    SPIKE_KEY_CONTEXT, SystemTime, Target, expiry::expires, local_time, time_of_day,
 };
 use crate::{
-    dashboard::visual::{Metrics, hint, megabytes, percent, section},
+    dashboard::visual::{Metrics, hint, megabytes, number, panel, panel_title, percent},
     preferences::diagnosis::{
         SpikeMeasurement, SpikeSummary, SpikeValue, StoreFailure, StoreStatus,
     },
 };
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Disableable, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -14,6 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::time::Duration;
 
 #[cfg(all(test, debug_assertions))]
 mod tests;
@@ -27,9 +30,8 @@ impl DashboardView {
         cx: &mut Context<Self>,
     ) -> Div {
         v_flex()
-            .gap_2()
+            .gap_1()
             .min_w_0()
-            .px_4()
             .when(self.history.alert_expired, |d| {
                 let text =
                     "알림 당시 상세 사용량이 만료되었습니다. 상세 사용량은 최근 15분만 볼 수 있습니다.";
@@ -50,34 +52,54 @@ impl DashboardView {
     fn spike_summaries(&self, resource: Resource, m: Metrics, cx: &mut Context<Self>) -> Div {
         let disabled = self.settings.is_open();
         let open = self.history.spikes_open;
-        let panel = v_flex().gap_2().child(
-            Button::new("spike-summaries")
-                .ghost()
-                .small()
-                .label(if open {
-                    "높은 사용량 기록 접기"
-                } else {
-                    "높은 사용량 기록"
-                })
-                .selected(open)
-                .disabled(disabled)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.history.spikes_open = !this.history.spikes_open;
-                    if !this.history.spikes_open {
-                        this.history.expiry = None;
-                    }
+        let disclosure = v_flex()
+            .key_context(SPIKE_KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &CollapseSpikeSummaries, window, cx| {
+                if this.history.spikes_open {
+                    this.history.spikes_open = false;
+                    this.history.expiry = None;
+                    this.history.spikes.focus(window, cx);
                     cx.notify();
-                })),
-        );
+                }
+            }))
+            .gap_2()
+            .child(
+                h_flex().px_1().child(
+                    Button::new("spike-summaries")
+                        .ghost()
+                        .xsmall()
+                        .icon(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label(if open {
+                            "높은 사용량 기록 접기"
+                        } else {
+                            "높은 사용량 기록"
+                        })
+                        .selected(open)
+                        .aria_expanded(open)
+                        .disabled(disabled)
+                        .track_focus(&self.history.spikes)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.history.spikes_open = !this.history.spikes_open;
+                            if !this.history.spikes_open {
+                                this.history.expiry = None;
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
         if !open {
-            return panel;
+            return disclosure;
         }
         let Some(session) = &self.history.session else {
-            return panel;
+            return disclosure;
         };
         let Ok(snapshot) = session.diagnosis() else {
             self.reconcile_spike_expiry(resource, None, cx);
-            return panel.child(hint(
+            return disclosure.child(hint(
                 m,
                 "높은 사용량 기록을 불러오지 못했습니다. 앱을 다시 여세요.",
             ));
@@ -119,27 +141,41 @@ impl DashboardView {
         };
         let now = cx.background_executor().now();
         let mut next: Option<Instant> = None;
-        let panel = panel.child(
-            section(m, "최근 24시간")
-                .child(hint(m, "당시 상세 사용량은 최근 15분만 볼 수 있습니다."))
-                .children(status.map(|text| {
-                    hint(m, text)
-                        .id("spike-summary-status")
-                        .role(Role::Status)
-                        .aria_label(text)
-                        .test_support()
-                }))
-                .children(summaries.map(|summary| {
-                    let row = summary_row(m, &summary);
-                    match session.summary_history_link(&summary, now) {
-                        Some((key, observed_at)) => {
-                            let due = expires(observed_at);
-                            next = Some(next.map_or(due, |previous| previous.min(due)));
-                            row.child(
+        let content = panel(m)
+            .child(panel_title(m, IconName::Archive, "최근 24시간 저장 요약"))
+            .child(hint(
+                m,
+                "상세 사용량은 현재 수집 세션의 최근 15분 동안 볼 수 있습니다.",
+            ))
+            .children(status.map(|text| {
+                hint(m, text)
+                    .p_2()
+                    .rounded_md()
+                    .bg(m.background)
+                    .id("spike-summary-status")
+                    .role(Role::Status)
+                    .aria_label(text)
+                    .test_support()
+            }))
+            .children(summaries.map(|summary| {
+                let row = summary_row(m, &summary);
+                match session.summary_history_link(&summary, now) {
+                    Some((key, observed_at)) => {
+                        let due = expires(observed_at);
+                        next = Some(next.map_or(due, |previous| previous.min(due)));
+                        row.child(
+                            h_flex().child(
                                 Button::new(("spike-history", key.sequence()))
                                     .outline()
                                     .xsmall()
+                                    .icon(IconName::ArrowUpRight)
                                     .label("당시 사용량 보기")
+                                    .accessibility_label(
+                                        clock_text(summary.reading().first_at).map_or_else(
+                                            || "당시 사용량 보기".into(),
+                                            |time| format!("{time} · 당시 사용량 보기"),
+                                        ),
+                                    )
                                     .disabled(disabled)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let now = cx.background_executor().now();
@@ -148,17 +184,34 @@ impl DashboardView {
                                                 session.summary_history_key(&summary, now)
                                             });
                                         if current == Some(key) {
-                                            this.inspect_history_sample(resource, key, window, cx);
+                                            this.open_history(
+                                                Entry {
+                                                    span: HISTORY_SPAN,
+                                                    target: Target::Sample(key),
+                                                    painted_end: None,
+                                                    opener: this.history.spikes.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
                                         }
                                     })),
-                            )
-                        }
-                        None => row.child(hint(m, "당시 상세 사용량이 남아 있지 않습니다.")),
+                            ),
+                        )
                     }
-                })),
-        );
+                    None => row.child(hint(m, "당시 상세 사용량이 남아 있지 않습니다.")),
+                }
+            }));
         self.reconcile_spike_expiry(resource, next, cx);
-        panel
+        if self.window_visible && self.allows_motion(cx) {
+            disclosure.child(content.with_animation(
+                "spike-summaries-disclosure",
+                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                |content, t| content.opacity(0.72 + 0.28 * t),
+            ))
+        } else {
+            disclosure.child(content)
+        }
     }
 
     fn reconcile_spike_expiry(
@@ -210,9 +263,9 @@ fn summary_row(m: Metrics, summary: &SpikeSummary) -> Stateful<Div> {
     v_flex()
         .id(format!("spike:{:?}", reading.first_at))
         .min_w_0()
-        .gap_1()
+        .gap_2()
         .py_2()
-        .border_b_1()
+        .border_t_1()
         .border_color(m.border)
         .child(
             h_flex()
@@ -222,13 +275,29 @@ fn summary_row(m: Metrics, summary: &SpikeSummary) -> Stateful<Div> {
                 .test_support()
                 .flex_wrap()
                 .gap_2()
-                .child(text),
+                .child(number(value).text_base().text_color(m.caution))
+                .child(hint(m, time))
+                .child(hint(
+                    m,
+                    format!("{}초 이상 지속", reading.sustained_seconds),
+                )),
         )
+        .when(!summary.leaders().is_empty(), |row| {
+            row.child(hint(m, "당시 사용량이 높은 앱"))
+        })
         .children(summary.leaders().iter().map(|leader| {
-            hint(
-                m,
-                format!("{} · {}", leader.name, reading_value(leader.value)),
-            )
+            h_flex()
+                .min_w_0()
+                .gap_2()
+                .text_sm()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(leader.name.clone()),
+                )
+                .child(number(reading_value(leader.value)).flex_shrink_0())
         }))
 }
 

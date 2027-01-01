@@ -115,7 +115,7 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
         assert!(window.try_find("process-101-1").is_none());
         assert!(window.find(HELPER).visible());
         assert_eq!(window.find("app-total-cpu").value(), Some("6%"));
-        assert_eq!(window.find("app-total-memory").value(), Some("3 GB"));
+        assert_eq!(window.find("app-total-memory").value(), Some("2.8 GB"));
         assert_eq!(window.find("app-total-read").value(), Some("0.20 MB/s"));
         assert_eq!(window.find("app-total-write").value(), Some("0.10 MB/s"));
         assert!(
@@ -160,10 +160,16 @@ fn diagnosis_inspector_modes(cx: &mut TestAppContext) {
                 .contains("PID 102")
         );
         window.press("down", cx);
+        assert_eq!(window.find("process-inspector").label(), Some("Editor"));
+        assert!(
+            window.find(EDITOR).bounds().top() < window.find("background-app-group").bounds().top()
+        );
+        window.press("down", cx);
         assert_eq!(
             window.find("process-inspector").label(),
-            Some("기타 (소속 앱 미확인)")
+            Some("기타 프로세스")
         );
+        window.press("up", cx);
         window.press("up", cx);
         assert_eq!(window.find(BROWSER).focused(), Some(true));
         window.click(HELPER, cx);

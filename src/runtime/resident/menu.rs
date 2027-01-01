@@ -1,10 +1,14 @@
 use super::MonitorSession;
 use crate::{
     dashboard::{MenuChange, MenuSettings, mini},
+    dashboard_model::missing_text,
     preferences::diagnosis::MenuMetric,
 };
 use gpui_kit::App;
-use mactivity::mac_status::{MacStatus, MenuAction, MenuPresentation, PlatformError};
+use mactivity::{
+    mac_status::{MacStatus, MenuAction, MenuPresentation, PlatformError},
+    metrics::Missing,
+};
 use std::io;
 
 const MENU_UNAVAILABLE: &str = "메뉴 막대 사용 불가 · 창을 닫으면 종료";
@@ -151,7 +155,13 @@ impl MonitorSession {
         let detail = if restore_failed {
             Some(RESTORE_FAILED)
         } else {
-            monitor.collection_status().or(reason)
+            monitor.collection_status().or(reason.map(|reason| {
+                if metric == MenuMetric::Power && reason == Missing::Disabled {
+                    "온도·전력 추가 측정 꺼짐"
+                } else {
+                    missing_text(reason)
+                }
+            }))
         };
         let presentation = MenuPresentation {
             title: &title,

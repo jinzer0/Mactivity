@@ -44,6 +44,11 @@ fn frame(stamp: Stamp, owners: impl IntoIterator<Item = (Owner, f64)>) -> Produc
 fn retained(names: &AppNames) -> (usize, usize, usize) {
     let scheduled: usize = names.checks.values().map(Vec::len).sum();
     assert_eq!(scheduled, names.identities.len(), "one check per owner");
+    assert_eq!(
+        names.labels.len(),
+        names.identities.len(),
+        "one label per owner"
+    );
     (
         names.identities.len(),
         names.groups.len(),

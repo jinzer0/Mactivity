@@ -149,12 +149,18 @@ impl Destination {
             assert!(inspector.bounds().bottom() <= win.viewport_size().height);
             assert!(win.find("selected-process").visible());
             reading(win, "app-total-cpu", "24%");
-            reading(win, "app-total-memory", "1 GB");
+            reading(win, "app-total-memory", "953.7 MB");
         }
         match self {
             Cpu => {
                 reading(win, "cpu-device-usage", "40%");
-                assert!(win.find("core-fill-0").visible());
+                let first_core = win.find("core-fill-0");
+                assert!(
+                    first_core.visible(),
+                    "CPU core meter {:?} outside {:?}",
+                    first_core.bounds(),
+                    win.viewport_size(),
+                );
                 assert!(win.find("history-chart").visible());
             }
             Gpu => {
@@ -164,6 +170,7 @@ impl Destination {
             }
             Ram => {
                 reading(win, "ram-capacity-percent", "50%");
+                reading(win, "ram-used-capacity", "7.5 GB / 14.9 GB");
                 assert!(win.find("history-chart").visible());
             }
             Battery => {

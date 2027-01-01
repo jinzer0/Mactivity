@@ -122,7 +122,7 @@ fn recovery11_summary_access_restored(cx: &mut TestAppContext) {
         "restoring summary access must preserve saved consent without resuming recording"
     );
     for ((resource, rows, _), (expected_resource, expected_reading)) in
-        panels.iter().zip([("CPU", "90%"), ("RAM", "8 GB")])
+        panels.iter().zip([("CPU", "90%"), ("RAM", "7.5 GB")])
     {
         assert_eq!(resource.as_deref(), Some(expected_resource));
         assert!(
@@ -215,7 +215,7 @@ fn recovery12_staging_access_restored(cx: &mut TestAppContext) {
     let settings = record_status(cx, window);
     let panels = restored_panels(cx, window);
     for ((resource, rows, _), (expected_resource, expected_reading)) in
-        panels.iter().zip([("CPU", "90%"), ("RAM", "8 GB")])
+        panels.iter().zip([("CPU", "90%"), ("RAM", "7.5 GB")])
     {
         assert_eq!(resource.as_deref(), Some(expected_resource));
         assert!(
